@@ -64,7 +64,9 @@ curl -X POST https://<this-deployment>.vercel.app/api/extract \
 - `POT_SERVER` (toolz-pot) is best-effort: the token is minted against the
   session's own visitorData (YouTube validates token<->visitor binding) and
   attached per-request (`getBasicInfo(id, { client, po_token })`, the
-  documented youtubei.js API). Tokenless still serves unwalled videos.
+  documented youtubei.js API). Each extraction tries tokenless clients
+  first (a bad token can poison a good request into a 400), then repeats
+  with the token; tokenless still serves unwalled videos.
 - `retrieve_player: true` fetches YouTube's player JS on cold start
   (a few seconds, inside `maxDuration: 60`).
 - Clients tried in order: IOS → ANDROID → WEB_EMBEDDED.

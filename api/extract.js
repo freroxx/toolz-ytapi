@@ -254,39 +254,55 @@ async function extractVideo(videoId) {
   // Best effort throughout: tokenless still serves unwalled videos.
   const yt = await getSession();
   const visitorData = yt.session?.context?.client?.visitorData || null;
-  const poToken = await fetchPoToken(visitorData || videoId);
-  const withToken = poToken ? { po_token: poToken } : {};
-  console.error(
-    `[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}… ` +
-    `pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}`,
-  );
+  console.error(`[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}…`);
   const attempts = [];
-  for (const client of CLIENTS) {
-    let info = null;
-    try {
-      info = await yt.getBasicInfo(videoId, { client, ...withToken });
-    } catch (e) {
-      attempts.push(`${client}: transport (${String((e && e.message) || e).replace(/\s+/g, ' ').trim().slice(0, 220)})`);
-      continue;
+  // Two passes: tokenless first (a bad token can poison an otherwise good
+  // request into a 400), tokened second. First success wins; failures
+  // accumulate across both passes for one decisive error.
+  const runPass = async (token, suffix) => {
+    const withToken = token ? { po_token: token } : {};
+    for (const client of CLIENTS) {
+      const tag = `${client}${suffix}`;
+      let info = null;
+      try {
+        info = await yt.getBasicInfo(videoId, { client, ...withToken });
+      } catch (e) {
+        attempts.push(`${tag}: transport (${String((e && e.message) || e).replace(/\s+/g, ' ').trim().slice(0, 220)})`);
+        continue;
+      }
+      const ps = info && info.playability_status;
+      const status = ps && ps.status;
+      const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+      if (status !== 'OK') {
+        attempts.push(`${tag}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
+        if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
+        const mapped = playabilityError(info.playability_status);
+        const err = new Error(mapped.detail);
+        err.code = mapped.error;
+        throw err;
+      }
+      await decipherMissing(info, yt.session || yt);
+      const data = mapInfo(info, videoId);
+      if (!data.formats.length) {
+        attempts.push(`${tag}: no direct URLs`);
+        continue;
+      }
+      return { data, client };
     }
-    const ps = info && info.playability_status;
-    const status = ps && ps.status;
-    const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
-    if (status !== 'OK') {
-      attempts.push(`${client}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
-      if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
-      const mapped = playabilityError(info.playability_status);
-      const err = new Error(mapped.detail);
-      err.code = mapped.error;
-      throw err;
-    }
-    await decipherMissing(info, yt.session || yt);
-    const data = mapInfo(info, videoId);
-    if (!data.formats.length) {
-      attempts.push(`${client}: no direct URLs`);
-      continue;
-    }
-    return { data, client };
+    return null;
+  };
+  const plain = await runPass(null, '');
+  if (plain) return plain;
+  let poToken = null;
+  try {
+    poToken = await fetchPoToken(visitorData || videoId);
+  } catch {
+    poToken = null;
+  }
+  console.error(`[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}`);
+  if (poToken) {
+    const tokened = await runPass(poToken, '(pot)');
+    if (tokened) return tokened;
   }
   const err = new Error(
     `No client returned direct streams [pot=${poToken ? 'yes' : 'no'}] [${attempts.join('; ') || 'unknown'}]`,

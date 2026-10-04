@@ -273,11 +273,28 @@ describe('extractVideo', () => {
       if (prev !== undefined) process.env.POT_SERVER = prev;
     }
   });
-  it('mints against the session visitor and attaches the token per-request', async () => {
+  function goodSession(capture) {
+    return {
+      session: { context: { client: { visitorData: 'VISITOR123' } } },
+      getBasicInfo: async (id, opts) => {
+        capture(opts);
+        return {
+          playability_status: { status: 'OK', reason: '' },
+          streaming_data: {
+            formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
+            adaptive_formats: [],
+          },
+          basic_info: {},
+        };
+      },
+    };
+  }
+  it('tries tokenless first, then tokened: tokened wins', async () => {
     const prev = process.env.POT_SERVER;
     process.env.POT_SERVER = 'https://pot.example';
     let seenBinding = null;
-    let seenOpts = null;
+    const seenOpts = [];
+    let calls = 0;
     _deps.fetchFn = async (url, opts) => {
       seenBinding = JSON.parse(opts.body).content_binding;
       return { ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) };
@@ -285,7 +302,15 @@ describe('extractVideo', () => {
     _deps.sessionFactory = async () => ({
       session: { context: { client: { visitorData: 'VISITOR123' } } },
       getBasicInfo: async (id, opts) => {
-        seenOpts = opts;
+        calls += 1;
+        seenOpts.push({ ...opts });
+        if (calls <= 3) {
+          return {
+            playability_status: { status: 'OK', reason: '' },
+            streaming_data: { formats: [], adaptive_formats: [] },
+            basic_info: {},
+          };
+        }
         return {
           playability_status: { status: 'OK', reason: '' },
           streaming_data: {
@@ -297,10 +322,28 @@ describe('extractVideo', () => {
       },
     });
     try {
-      await extractVideo('WKfZZvSVAjs');
-      assert.equal(seenBinding, 'VISITOR123'); // token bound to the requesting visitor
-      assert.equal(seenOpts.po_token, 'VIDTOKEN'); // attached per-request (youtubei.js API)
-      assert.equal(seenOpts.client, 'IOS');
+      const { data, client } = await extractVideo('WKfZZvSVAjs');
+      assert.equal(data.formats.length, 1);
+      assert.equal(client, 'IOS');
+      assert.equal(seenBinding, 'VISITOR123'); // minted against the requesting visitor
+      assert.ok(!('po_token' in seenOpts[0])); // tokenless pass first
+      assert.equal(seenOpts[3].po_token, 'VIDTOKEN'); // token attached per-request
+      assert.equal(seenOpts[3].client, 'IOS');
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
+  });
+  it('skips minting entirely when tokenless succeeds', async () => {
+    const prev = process.env.POT_SERVER;
+    process.env.POT_SERVER = 'https://pot.example';
+    let minted = false;
+    _deps.fetchFn = async () => { minted = true; return { ok: true, json: async () => ({ poToken: 'X' }) }; };
+    _deps.sessionFactory = async () => goodSession(() => {});
+    try {
+      const { data } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(data.formats.length, 1);
+      assert.equal(minted, false);
     } finally {
       _resetState();
       if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
@@ -318,15 +361,12 @@ describe('extractVideo', () => {
       session: {},
       getBasicInfo: async () => ({
         playability_status: { status: 'OK', reason: '' },
-        streaming_data: {
-          formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
-          adaptive_formats: [],
-        },
+        streaming_data: { formats: [], adaptive_formats: [] },
         basic_info: {},
       }),
     });
     try {
-      await extractVideo('WKfZZvSVAjs');
+      await assert.rejects(extractVideo('WKfZZvSVAjs'), /\[pot=yes\]/);
       assert.equal(seenBinding, 'WKfZZvSVAjs');
     } finally {
       _resetState();
