@@ -242,6 +242,7 @@ describe('extractVideo', () => {
     });
     try {
       await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => {
+        assert.match(e.message, /\[pot=no\]/);
         assert.match(e.message, /IOS: LOGIN_REQUIRED \(denied\)/);
         assert.match(e.message, /ANDROID: no direct URLs/);
         assert.match(e.message, /WEB_EMBEDDED: transport/);

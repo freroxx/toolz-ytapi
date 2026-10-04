@@ -266,7 +266,7 @@ async function extractVideo(videoId) {
     try {
       info = await yt.getBasicInfo(videoId, { client, ...withToken });
     } catch (e) {
-      attempts.push(`${client}: transport (${String((e && e.message) || e).slice(0, 80)})`);
+      attempts.push(`${client}: transport (${String((e && e.message) || e).replace(/\s+/g, ' ').trim().slice(0, 220)})`);
       continue;
     }
     const ps = info && info.playability_status;
@@ -289,9 +289,10 @@ async function extractVideo(videoId) {
     return { data, client };
   }
   const err = new Error(
-    `No client returned direct streams [${attempts.join('; ') || 'unknown'}]`,
+    `No client returned direct streams [pot=${poToken ? 'yes' : 'no'}] [${attempts.join('; ') || 'unknown'}]`,
   );
   err.code = 'failed';
+  console.error(`[ytapi] ${videoId} failed:`, err.message);
   throw err;
 }
 
