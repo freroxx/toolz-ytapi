@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import handler from '../api/extract.js';
+import minterPkg from '../lib/minter.js';
 
 const {
   CLIENTS, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
@@ -139,6 +140,8 @@ describe('handler', () => {
     assert.equal(j.service, 'toolz-ytapi');
     assert.equal(j.youtubei, 'ok'); // real lib loads in-process
     assert.ok(['warm', 'cold', 'unavailable'].includes(j.minter));
+    assert.equal(typeof j.dom.jsdom, 'boolean');
+    assert.equal(typeof j.dom.canvas, 'boolean');
     assert.match(j.node, /^v\d+/);
   });
   it('rejects non-POST methods', async () => {
@@ -359,6 +362,31 @@ describe('extractVideo', () => {
     try {
       await assert.rejects(extractVideo('WKfZZvSVAjs'), /\[pot=yes\]/);
       assert.equal(seenBinding, 'WKfZZvSVAjs');
+    } finally {
+      _resetState();
+    }
+  });
+  it('surfaces the mint failure stage in the final error', async () => {
+    // Seed lib state with a real (mocked-transport) mint failure.
+    await assert.rejects(
+      minterPkg.mintPoToken('x', {
+        fetchFn: async () => { throw new Error('net down'); },
+        impl: {
+          BotGuardClient: { create: async () => ({}) },
+          WebPoMinter: { create: async () => ({}) },
+        },
+      }),
+    );
+    _deps.mintPoToken = async () => { throw new Error('minter broken'); };
+    _deps.sessionFactory = async () => ({
+      session: {},
+      getBasicInfo: async () => { throw new Error('403 wall'); },
+    });
+    try {
+      await assert.rejects(extractVideo('WKfZZvSVAjs'), (e) => {
+        assert.match(e.message, /\[pot=no mint:/);
+        return true;
+      });
     } finally {
       _resetState();
     }

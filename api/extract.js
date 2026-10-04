@@ -289,18 +289,30 @@ async function extractVideo(videoId) {
   const plain = await runPass(null, '');
   if (plain) return plain;
   let poToken = null;
+  let mintErr = null;
   try {
     poToken = await fetchPoToken(visitorData || videoId);
+    if (!poToken) {
+      try {
+        mintErr = require('../lib/minter').lastMintError();
+      } catch {
+        mintErr = null;
+      }
+    }
   } catch {
     poToken = null;
   }
-  console.error(`[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}`);
+  console.error(
+    `[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}` +
+    (mintErr ? ` mintErr=${mintErr}` : ''),
+  );
   if (poToken) {
     const tokened = await runPass(poToken, '(pot)');
     if (tokened) return tokened;
   }
   const err = new Error(
-    `No client returned direct streams [pot=${poToken ? 'yes' : 'no'}] [${attempts.join('; ') || 'unknown'}]`,
+    `No client returned direct streams [pot=${poToken ? 'yes' : 'no'}` +
+    `${mintErr ? ` mint:${mintErr}` : ''}] [${attempts.join('; ') || 'unknown'}]`,
   );
   err.code = 'failed';
   console.error(`[ytapi] ${videoId} failed:`, err.message);
@@ -347,8 +359,23 @@ async function handler(req, res) {
         youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
       }
       let minter = 'cold';
+      let dom = { jsdom: false, canvas: false };
       try {
-        minter = require('../lib/minter').minterStatus();
+        const lib = require('../lib/minter');
+        minter = lib.minterStatus();
+        try {
+          require('jsdom');
+          dom.jsdom = true;
+        } catch {
+          /* jsdom unavailable */
+        }
+        try {
+          const { createCanvas } = require('canvas');
+          createCanvas(2, 2).getContext('2d');
+          dom.canvas = true;
+        } catch {
+          /* native canvas unavailable: BotGuard fingerprinting degrades */
+        }
       } catch {
         minter = 'unavailable';
       }
@@ -360,6 +387,7 @@ async function handler(req, res) {
         cookies: Boolean((process.env.YOUTUBE_COOKIES || '').trim()),
         auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
         minter,
+        dom,
       });
       return;
     }
