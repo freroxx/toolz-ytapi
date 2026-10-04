@@ -61,10 +61,13 @@ curl -X POST https://<this-deployment>.vercel.app/api/extract \
 ## Notes
 
 - One Innertube session per warm lambda (sessions aren't video-bound).
-- `POT_SERVER` (toolz-pot) is best-effort: the token is minted against the
-  session's own visitorData (YouTube validates token<->visitor binding) and
-  attached per-request (`getBasicInfo(id, { client, po_token })`, the
-  documented youtubei.js API). Each extraction tries tokenless clients
+- PO tokens mint **in-process** (`lib/minter.js`, bgutils-js): the token is
+  minted against the session's own visitorData (YouTube validates
+  token<->visitor binding) and attached per-request (`getBasicInfo(id,
+  { client, po_token })`, the documented youtubei.js API). Mint and redeem
+  share one egress IP by construction — a separate minter deployment cannot
+  satisfy this, which is why `toolz-pot` is parked as reference only.
+  Each extraction tries tokenless clients
   first (a bad token can poison a good request into a 400), then repeats
   with the token; tokenless still serves unwalled videos.
 - `retrieve_player: true` fetches YouTube's player JS on cold start
