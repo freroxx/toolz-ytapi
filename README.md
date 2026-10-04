@@ -67,7 +67,7 @@ curl -X POST https://<this-deployment>.vercel.app/api/extract \
   documented youtubei.js API). Tokenless still serves unwalled videos.
 - `retrieve_player: true` fetches YouTube's player JS on cold start
   (a few seconds, inside `maxDuration: 60`).
-- Clients tried in order: IOS → ANDROID → WEB_EMBEDDED_PLAYER.
+- Clients tried in order: IOS → ANDROID → WEB_EMBEDDED.
 - GPL-3.0 (youtubei.js is GPL-3.0 licensed).
 
 ## Local dev / tests
