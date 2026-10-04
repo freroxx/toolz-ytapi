@@ -4,6 +4,7 @@ import handler from '../api/extract.js';
 
 const {
   videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
+  fetchPoToken, _deps, _resetState,
 } = handler._internals;
 
 describe('videoIdOf', () => {
@@ -168,6 +169,44 @@ describe('handler', () => {
     assert.equal(res.statusCode, 500);
     assert.equal(JSON.parse(res.body).error, 'crash');
     if (prev !== undefined) process.env.YTAPI_SECRET = prev;
+  });
+});
+
+describe('fetchPoToken', () => {
+  it('mints per-video tokens against the configured server', async () => {
+    const prev = process.env.POT_SERVER;
+    process.env.POT_SERVER = 'https://pot.example';
+    let seen = null;
+    _deps.fetchFn = async (url, opts) => {
+      seen = { url, body: JSON.parse(opts.body) };
+      return { ok: true, json: async () => ({ poToken: 'TOKEN123' }) };
+    };
+    try {
+      assert.equal(await fetchPoToken('WKfZZvSVAjs'), 'TOKEN123');
+      assert.equal(seen.url, 'https://pot.example/get_pot');
+      assert.equal(seen.body.content_binding, 'WKfZZvSVAjs');
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
+  });
+  it('returns null without a server, on HTTP errors, and on transport failure', async () => {
+    const prev = process.env.POT_SERVER;
+    try {
+      delete process.env.POT_SERVER;
+      let called = false;
+      _deps.fetchFn = async () => { called = true; return { ok: true, json: async () => ({}) }; };
+      assert.equal(await fetchPoToken('x'), null);
+      assert.equal(called, false);
+      process.env.POT_SERVER = 'https://pot.example';
+      _deps.fetchFn = async () => ({ ok: false, status: 500 });
+      assert.equal(await fetchPoToken('x'), null);
+      _deps.fetchFn = async () => { throw new Error('down'); };
+      assert.equal(await fetchPoToken('x'), null);
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
   });
 });
 

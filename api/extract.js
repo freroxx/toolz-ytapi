@@ -175,18 +175,53 @@ function playabilityError(playability) {
   return { error: 'unavailable', detail: reason.slice(0, 200) || `Playability: ${status || 'unknown'}.` };
 }
 
-// One Innertube session per warm lambda (session is not video-bound).
+// One Innertube session per warm lambda (sessions aren't video-bound) —
+// EXCEPT when a per-video PO token is used: tokens are minted for one
+// content_binding, so a tokened session is built fresh per extraction.
 let sessionPromise = null;
 
-async function getSession() {
+// Test seam: stub network/session creation in unit tests.
+const _deps = {
+  fetchFn: (...args) => fetch(...args),
+  sessionFactory: null, // (cookieHeader, poToken|null) => Promise<Innertube>
+};
+
+async function fetchPoToken(videoId) {
+  const base = (process.env.POT_SERVER || '').trim().replace(/\/$/, '');
+  if (!base) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const res = await _deps.fetchFn(`${base}/get_pot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content_binding: videoId }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const body = await res.json();
+    return (body && body.poToken) || null;
+  } catch {
+    return null; // token server down/slow: fall back to tokenless (works for unwalled videos)
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getSession(poToken) {
+  const cookieHeader = cookiesToHeader(process.env.YOUTUBE_COOKIES);
+  const build = async (token) => {
+    if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader, token);
+    const Innertube = await loadInnertube();
+    return Innertube.create({
+      cookie: cookieHeader,
+      retrieve_player: true,
+      ...(token ? { po_token: token } : {}),
+    });
+  };
+  if (poToken) return build(poToken); // video-bound token: fresh session, never cached
   if (!sessionPromise) {
-    sessionPromise = (async () => {
-      const Innertube = await loadInnertube();
-      return Innertube.create({
-        cookie: cookiesToHeader(process.env.YOUTUBE_COOKIES),
-        retrieve_player: true,
-      });
-    })().catch((e) => {
+    sessionPromise = build(null).catch((e) => {
       sessionPromise = null;
       throw e;
     });
@@ -212,7 +247,11 @@ async function decipherMissing(info, session) {
 }
 
 async function extractVideo(videoId) {
-  const yt = await getSession();
+  // Best effort: a fresh PO token defeats per-video bot gating (the exact
+  // case where cookies alone return cipher-only streams). Tokenless still
+  // works for unwalled videos, so a dead/slow token server never blocks us.
+  const poToken = await fetchPoToken(videoId);
+  const yt = await getSession(poToken);
   let lastErr = null;
   for (const client of CLIENTS) {
     let info = null;
@@ -344,4 +383,11 @@ module.exports._internals = {
   mapInfo,
   playabilityError,
   checkAuth,
+  fetchPoToken,
+  _deps,
+  _resetState: () => {
+    sessionPromise = null;
+    _deps.fetchFn = (...args) => fetch(...args);
+    _deps.sessionFactory = null;
+  },
 };
