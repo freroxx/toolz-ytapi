@@ -23,29 +23,30 @@
 
 const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED_PLAYER'];
 
-// youtubei.js v18 is pure ESM. require(esm) works on Node >= 22.12 (our
-// engines pin), but the import is done LAZILY so that a load failure
-// becomes a 502 JSON answer (visible in the response) instead of a cold
-// FUNCTION_INVOCATION_FAILED crash (visible nowhere).
+// youtubei.js v18 is pure ESM and uses top-level await, so require() can
+// never load it (even on Node 22) — dynamic import() is mandatory. The
+// import stays LAZY so a load failure becomes a 502 JSON answer (visible in
+// the response) instead of a cold FUNCTION_INVOCATION_FAILED crash.
 let _Innertube = null;
-let _loadError = null;
+let _loadPromise = null;
 
-function loadInnertube() {
+async function loadInnertube() {
   if (_Innertube) return _Innertube;
-  if (_loadError) throw _loadError;
-  try {
-    // eslint-disable-next-line global-require, import/no-dynamic-require
-    _Innertube = require('youtubei.js').Innertube;
-  } catch (e) {
-    _loadError = e;
-    throw e;
+  if (!_loadPromise) {
+    _loadPromise = import('youtubei.js').then(
+      (m) => {
+        const IT = m.Innertube || (m.default && m.default.Innertube) || m.default;
+        if (typeof IT !== 'function') throw new Error('youtubei.js did not export Innertube');
+        _Innertube = IT;
+        return IT;
+      },
+      (e) => {
+        _loadPromise = null;
+        throw e;
+      },
+    );
   }
-  if (typeof _Innertube !== 'function') {
-    const e = new Error('youtubei.js did not export Innertube');
-    _loadError = e;
-    throw e;
-  }
-  return _Innertube;
+  return _loadPromise;
 }
 
 function videoIdOf(raw) {
@@ -180,7 +181,7 @@ let sessionPromise = null;
 async function getSession() {
   if (!sessionPromise) {
     sessionPromise = (async () => {
-      const Innertube = loadInnertube();
+      const Innertube = await loadInnertube();
       return Innertube.create({
         cookie: cookiesToHeader(process.env.YOUTUBE_COOKIES),
         retrieve_player: true,
@@ -280,7 +281,7 @@ async function handler(req, res) {
     if (req.method === 'GET') {
       let youtubei = 'ok';
       try {
-        loadInnertube();
+        await loadInnertube();
       } catch (e) {
         youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
       }
