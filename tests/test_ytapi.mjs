@@ -170,6 +170,8 @@ describe('handler', () => {
     if (prev !== undefined) process.env.YTAPI_SECRET = prev;
   });
 });
+
+describe('checkAuth', () => {
   it('opens only when the operator set no secret', () => {
     const prev = process.env.YTAPI_SECRET;
     delete process.env.YTAPI_SECRET;

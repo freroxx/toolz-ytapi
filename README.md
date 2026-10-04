@@ -28,7 +28,15 @@ The main API calls this server-to-server as a **fallback**: yt-dlp first
 4. Deploy, then in `toolz-downloadz-api` set
    `YT_EXTRACT_URL=https://<this-deployment>.vercel.app` and redeploy it.
 
-Verify:
+Verify (ping first — no secret needed, tells you if the function loads):
+
+```bash
+curl https://<this-deployment>.vercel.app/api/extract
+# {"ok":true,"service":"toolz-ytapi","node":"v22.x","youtubei":"ok",
+#  "cookies":true,"auth":true}
+```
+
+Then extract:
 
 ```bash
 curl -X POST https://<this-deployment>.vercel.app/api/extract \
