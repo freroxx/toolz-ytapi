@@ -80,6 +80,7 @@ curl -X POST https://<this-deployment>.vercel.app/api/extract \
 ```bash
 npm install
 npm test   # node --test, offline (mocked transport)
+npm run build  # esbuild bundle -> api/ytapi.cjs (what Vercel deploys)
 ```
 
 `YOUTUBE_COOKIES`/`YTAPI_SECRET` come from `.env.example`; never commit them.

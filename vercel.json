@@ -1,7 +1,19 @@
 {
-  "functions": {
-    "api/extract.js": {
-      "maxDuration": 60
+  "buildCommand": "npm run build",
+  "builds": [
+    {
+      "src": "api/ytapi.cjs",
+      "use": "@vercel/node",
+      "config": {
+        "maxDuration": 60,
+        "includeFiles": ["api/xhr-sync-worker.js"]
+      }
     }
-  }
+  ],
+  "routes": [
+    {
+      "src": "/api/extract",
+      "dest": "/api/ytapi.cjs"
+    }
+  ]
 }
