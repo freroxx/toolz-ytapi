@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import handler from '../api/extract.js';
 
 const {
-  videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
-  fetchPoToken, _deps, _resetState,
+  CLIENTS, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
+  fetchPoToken, extractVideo, _deps, _resetState,
 } = handler._internals;
 
 describe('videoIdOf', () => {
@@ -203,6 +203,97 @@ describe('fetchPoToken', () => {
       assert.equal(await fetchPoToken('x'), null);
       _deps.fetchFn = async () => { throw new Error('down'); };
       assert.equal(await fetchPoToken('x'), null);
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
+  });
+});
+
+describe('CLIENTS', () => {
+  it('uses only youtubei.js-valid client keys (invalid names throw at runtime)', () => {
+    assert.deepEqual(CLIENTS, ['IOS', 'ANDROID', 'WEB_EMBEDDED']);
+  });
+});
+
+describe('extractVideo', () => {
+  const emptyInfo = (status) => ({
+    playability_status: { status, reason: status === 'OK' ? '' : 'denied' },
+    streaming_data: { formats: [], adaptive_formats: [] },
+    basic_info: {},
+  });
+  function stubSession(perClient) {
+    _deps.sessionFactory = async () => ({
+      session: {},
+      getBasicInfo: async (id, { client }) => {
+        const r = perClient(client);
+        if (r instanceof Error) throw r;
+        return r;
+      },
+    });
+  }
+  it('aggregates per-client outcomes instead of masking them', async () => {
+    const prev = process.env.POT_SERVER;
+    delete process.env.POT_SERVER;
+    stubSession((client) => {
+      if (client === 'IOS') return emptyInfo('LOGIN_REQUIRED');
+      if (client === 'ANDROID') return emptyInfo('OK'); // OK but cipher-only
+      return new Error('Invalid client: WEB_EMBEDDED');
+    });
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => {
+        assert.match(e.message, /IOS: LOGIN_REQUIRED/);
+        assert.match(e.message, /ANDROID: no direct URLs/);
+        assert.match(e.message, /WEB_EMBEDDED: transport/);
+        return true;
+      });
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev;
+    }
+  });
+  it('returns the first client with direct URLs', async () => {
+    const prev = process.env.POT_SERVER;
+    delete process.env.POT_SERVER;
+    stubSession(() => ({
+      playability_status: { status: 'OK', reason: '' },
+      streaming_data: {
+        formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
+        adaptive_formats: [],
+      },
+      basic_info: { title: 'T' },
+    }));
+    try {
+      const { data, client } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(client, 'IOS');
+      assert.equal(data.formats.length, 1);
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev;
+    }
+  });
+  it('passes a minted PO token into a fresh session', async () => {
+    const prev = process.env.POT_SERVER;
+    process.env.POT_SERVER = 'https://pot.example';
+    let seenToken = 'unset';
+    _deps.fetchFn = async () => ({ ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) });
+    _deps.sessionFactory = async (cookies, token) => {
+      seenToken = token;
+      return {
+        session: {},
+        getBasicInfo: async () => ({
+          playability_status: { status: 'OK', reason: '' },
+          streaming_data: {
+            formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
+            adaptive_formats: [],
+          },
+          basic_info: {},
+        }),
+      };
+    };
+    try {
+      await extractVideo('WKfZZvSVAjs');
+      assert.equal(seenToken, 'VIDTOKEN');
     } finally {
       _resetState();
       if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;

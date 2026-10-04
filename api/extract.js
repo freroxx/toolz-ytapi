@@ -21,7 +21,7 @@
  * no m3u8 playlists, no cipher-only entries).
  */
 
-const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED_PLAYER'];
+const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED'];
 
 // youtubei.js v18 is pure ESM and uses top-level await, so require() can
 // never load it (even on Node 22) — dynamic import() is mandatory. The
@@ -252,18 +252,18 @@ async function extractVideo(videoId) {
   // works for unwalled videos, so a dead/slow token server never blocks us.
   const poToken = await fetchPoToken(videoId);
   const yt = await getSession(poToken);
-  let lastErr = null;
+  const attempts = [];
   for (const client of CLIENTS) {
     let info = null;
     try {
       info = await yt.getBasicInfo(videoId, { client });
     } catch (e) {
-      lastErr = e;
+      attempts.push(`${client}: transport (${String((e && e.message) || e).slice(0, 80)})`);
       continue;
     }
     const status = info && info.playability_status && info.playability_status.status;
     if (status !== 'OK') {
-      lastErr = new Error(`client ${client}: ${status}`);
+      attempts.push(`${client}: ${status || 'no-status'}`);
       if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
       const mapped = playabilityError(info.playability_status);
       const err = new Error(mapped.detail);
@@ -273,13 +273,13 @@ async function extractVideo(videoId) {
     await decipherMissing(info, yt.session || yt);
     const data = mapInfo(info, videoId);
     if (!data.formats.length) {
-      lastErr = new Error(`client ${client}: no direct stream URLs`);
+      attempts.push(`${client}: no direct URLs`);
       continue;
     }
     return { data, client };
   }
   const err = new Error(
-    `No client returned direct streams. Last: ${(lastErr && lastErr.message) || 'unknown'}`,
+    `No client returned direct streams [${attempts.join('; ') || 'unknown'}]`,
   );
   err.code = 'failed';
   throw err;
@@ -331,6 +331,7 @@ async function handler(req, res) {
         youtubei,
         cookies: Boolean((process.env.YOUTUBE_COOKIES || '').trim()),
         auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
+        pot: Boolean((process.env.POT_SERVER || '').trim()),
       });
       return;
     }
@@ -377,6 +378,7 @@ async function handler(req, res) {
 
 module.exports = handler;
 module.exports._internals = {
+  CLIENTS,
   videoIdOf,
   cookiesToHeader,
   formatRow,
@@ -384,6 +386,7 @@ module.exports._internals = {
   playabilityError,
   checkAuth,
   fetchPoToken,
+  extractVideo,
   _deps,
   _resetState: () => {
     sessionPromise = null;
