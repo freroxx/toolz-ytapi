@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import pkg from '../lib/minter.js';
 
 const {
-  mintPoToken, minterStatus, _resetMinter, _internals,
+  mintPoToken, minterStatus, lastMintError, _resetMinter, _internals,
 } = pkg;
 const { buildMinter } = _internals;
 
@@ -101,6 +101,13 @@ describe('minter (att/get fallback)', () => {
 });
 
 describe('minter (failures)', () => {
+  it('records DOM setup failure with its message', async () => {
+    await assert.rejects(
+      mintPoToken('x', { domSetup: () => { throw new Error("Cannot find module 'jsdom'"); } }),
+      /Cannot find module/,
+    );
+    assert.match(lastMintError(), /Cannot find module 'jsdom'/);
+  });
   it('names the stage when the integrity handshake is empty', async () => {
     const fetchFn = mockFetch([
       [(u) => u === 'https://www.youtube.com', CHALLENGE_HTML, false],

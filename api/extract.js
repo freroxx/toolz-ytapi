@@ -359,22 +359,22 @@ async function handler(req, res) {
         youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
       }
       let minter = 'cold';
-      let dom = { jsdom: false, canvas: false };
+      let dom = { jsdom: false, canvas: false, jsdomError: null, canvasError: null };
       try {
         const lib = require('../lib/minter');
         minter = lib.minterStatus();
         try {
           require('jsdom');
           dom.jsdom = true;
-        } catch {
-          /* jsdom unavailable */
+        } catch (e) {
+          dom.jsdomError = String((e && e.message) || e).slice(0, 160);
         }
         try {
           const { createCanvas } = require('canvas');
           createCanvas(2, 2).getContext('2d');
           dom.canvas = true;
-        } catch {
-          /* native canvas unavailable: BotGuard fingerprinting degrades */
+        } catch (e) {
+          dom.canvasError = String((e && e.message) || e).slice(0, 160);
         }
       } catch {
         minter = 'unavailable';

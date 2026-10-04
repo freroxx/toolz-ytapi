@@ -142,6 +142,8 @@ describe('handler', () => {
     assert.ok(['warm', 'cold', 'unavailable'].includes(j.minter));
     assert.equal(typeof j.dom.jsdom, 'boolean');
     assert.equal(typeof j.dom.canvas, 'boolean');
+    assert.ok(j.dom.jsdomError === null || typeof j.dom.jsdomError === 'string');
+    assert.ok(j.dom.canvasError === null || typeof j.dom.canvasError === 'string');
     assert.match(j.node, /^v\d+/);
   });
   it('rejects non-POST methods', async () => {
