@@ -208,25 +208,24 @@ async function fetchPoToken(videoId) {
   }
 }
 
-async function getSession(poToken) {
-  const cookieHeader = cookiesToHeader(process.env.YOUTUBE_COOKIES);
-  const build = async (token) => {
-    if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader, token);
-    const Innertube = await loadInnertube();
-    return Innertube.create({
-      cookie: cookieHeader,
-      retrieve_player: true,
-      ...(token ? { po_token: token } : {}),
-    });
-  };
-  if (poToken) return build(poToken); // video-bound token: fresh session, never cached
+async function getSession() {
   if (!sessionPromise) {
-    sessionPromise = build(null).catch((e) => {
+    sessionPromise = buildSession().catch((e) => {
       sessionPromise = null;
       throw e;
     });
   }
   return sessionPromise;
+}
+
+async function buildSession() {
+  const cookieHeader = cookiesToHeader(process.env.YOUTUBE_COOKIES);
+  if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader);
+  const Innertube = await loadInnertube();
+  return Innertube.create({
+    cookie: cookieHeader,
+    retrieve_player: true,
+  });
 }
 
 async function decipherMissing(info, session) {
@@ -247,16 +246,21 @@ async function decipherMissing(info, session) {
 }
 
 async function extractVideo(videoId) {
-  // Best effort: a fresh PO token defeats per-video bot gating (the exact
-  // case where cookies alone return cipher-only streams). Tokenless still
-  // works for unwalled videos, so a dead/slow token server never blocks us.
-  const poToken = await fetchPoToken(videoId);
-  const yt = await getSession(poToken);
+  // Token must be minted against the SAME visitor the player request
+  // carries (youtubei.js generates a random visitorData per session, and
+  // YouTube validates token<->visitor binding). So: reuse the cached
+  // session, mint against ITS visitor, attach the token per-request
+  // (getBasicInfo accepts { client, po_token }).
+  // Best effort throughout: tokenless still serves unwalled videos.
+  const yt = await getSession();
+  const visitorData = yt.session?.context?.client?.visitorData || null;
+  const poToken = await fetchPoToken(visitorData || videoId);
+  const withToken = poToken ? { po_token: poToken } : {};
   const attempts = [];
   for (const client of CLIENTS) {
     let info = null;
     try {
-      info = await yt.getBasicInfo(videoId, { client });
+      info = await yt.getBasicInfo(videoId, { client, ...withToken });
     } catch (e) {
       attempts.push(`${client}: transport (${String((e && e.message) || e).slice(0, 80)})`);
       continue;

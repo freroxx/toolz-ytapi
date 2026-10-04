@@ -272,28 +272,61 @@ describe('extractVideo', () => {
       if (prev !== undefined) process.env.POT_SERVER = prev;
     }
   });
-  it('passes a minted PO token into a fresh session', async () => {
+  it('mints against the session visitor and attaches the token per-request', async () => {
     const prev = process.env.POT_SERVER;
     process.env.POT_SERVER = 'https://pot.example';
-    let seenToken = 'unset';
-    _deps.fetchFn = async () => ({ ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) });
-    _deps.sessionFactory = async (cookies, token) => {
-      seenToken = token;
-      return {
-        session: {},
-        getBasicInfo: async () => ({
+    let seenBinding = null;
+    let seenOpts = null;
+    _deps.fetchFn = async (url, opts) => {
+      seenBinding = JSON.parse(opts.body).content_binding;
+      return { ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) };
+    };
+    _deps.sessionFactory = async () => ({
+      session: { context: { client: { visitorData: 'VISITOR123' } } },
+      getBasicInfo: async (id, opts) => {
+        seenOpts = opts;
+        return {
           playability_status: { status: 'OK', reason: '' },
           streaming_data: {
             formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
             adaptive_formats: [],
           },
           basic_info: {},
-        }),
-      };
-    };
+        };
+      },
+    });
     try {
       await extractVideo('WKfZZvSVAjs');
-      assert.equal(seenToken, 'VIDTOKEN');
+      assert.equal(seenBinding, 'VISITOR123'); // token bound to the requesting visitor
+      assert.equal(seenOpts.po_token, 'VIDTOKEN'); // attached per-request (youtubei.js API)
+      assert.equal(seenOpts.client, 'IOS');
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
+  });
+  it('falls back to videoId binding when the session has no visitor', async () => {
+    const prev = process.env.POT_SERVER;
+    process.env.POT_SERVER = 'https://pot.example';
+    let seenBinding = null;
+    _deps.fetchFn = async (url, opts) => {
+      seenBinding = JSON.parse(opts.body).content_binding;
+      return { ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) };
+    };
+    _deps.sessionFactory = async () => ({
+      session: {},
+      getBasicInfo: async () => ({
+        playability_status: { status: 'OK', reason: '' },
+        streaming_data: {
+          formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
+          adaptive_formats: [],
+        },
+        basic_info: {},
+      }),
+    });
+    try {
+      await extractVideo('WKfZZvSVAjs');
+      assert.equal(seenBinding, 'WKfZZvSVAjs');
     } finally {
       _resetState();
       if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
