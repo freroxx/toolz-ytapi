@@ -60,7 +60,11 @@ curl -X POST https://<this-deployment>.vercel.app/api/extract \
 
 ## Notes
 
-- One Innertube session per warm lambda (sessions aren't video-bound).
+- One Innertube session per warm lambda (sessions aren't video-bound),
+  except tokened sessions: PO tokens are minted per video, so those
+  sessions are built fresh per extraction and never cached.
+- `POT_SERVER` (toolz-pot) is best-effort: fresh token per video defeats
+  per-video bot gating; tokenless still serves unwalled videos.
 - `retrieve_player: true` fetches YouTube's player JS on cold start
   (a few seconds, inside `maxDuration: 60`).
 - Clients tried in order: IOS → ANDROID → WEB_EMBEDDED_PLAYER.
