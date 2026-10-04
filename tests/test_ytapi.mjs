@@ -115,7 +115,61 @@ describe('playabilityError', () => {
   });
 });
 
-describe('checkAuth', () => {
+describe('handler', () => {
+  function mockRes() {
+    return {
+      statusCode: 200, headers: {}, body: '',
+      setHeader(k, v) { this.headers[k] = v; },
+      end(s) { this.body = s; },
+    };
+  }
+  function postReq(body, headers = {}) {
+    const data = Buffer.from(JSON.stringify(body));
+    return {
+      method: 'POST', headers,
+      async *[Symbol.asyncIterator]() { yield data; },
+    };
+  }
+  it('GET ping reports liveness without secrets', async () => {
+    const res = mockRes();
+    await handler({ method: 'GET', headers: {} }, res);
+    assert.equal(res.statusCode, 200);
+    const j = JSON.parse(res.body);
+    assert.equal(j.service, 'toolz-ytapi');
+    assert.equal(j.youtubei, 'ok'); // real lib loads in-process
+    assert.match(j.node, /^v\d+/);
+  });
+  it('rejects non-POST methods', async () => {
+    const res = mockRes();
+    await handler({ method: 'PUT', headers: {} }, res);
+    assert.equal(res.statusCode, 405);
+  });
+  it('enforces the shared secret when set', async () => {
+    const prev = process.env.YTAPI_SECRET;
+    process.env.YTAPI_SECRET = 's3cr3t-value-123456789012345678';
+    const denied = mockRes();
+    await handler(postReq({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }), denied);
+    assert.equal(denied.statusCode, 401);
+    if (prev !== undefined) process.env.YTAPI_SECRET = prev; else delete process.env.YTAPI_SECRET;
+  });
+  it('rejects non-YouTube URLs with 400', async () => {
+    const prev = process.env.YTAPI_SECRET;
+    delete process.env.YTAPI_SECRET;
+    const res = mockRes();
+    await handler(postReq({ url: 'https://vimeo.com/1' }, {}), res);
+    assert.equal(res.statusCode, 400);
+    if (prev !== undefined) process.env.YTAPI_SECRET = prev;
+  });
+  it('never throws: broken request answers 500 JSON, not a crash', async () => {
+    const prev = process.env.YTAPI_SECRET;
+    delete process.env.YTAPI_SECRET;
+    const res = mockRes();
+    await handler({ method: 'POST', headers: {} }, res); // not async-iterable
+    assert.equal(res.statusCode, 500);
+    assert.equal(JSON.parse(res.body).error, 'crash');
+    if (prev !== undefined) process.env.YTAPI_SECRET = prev;
+  });
+});
   it('opens only when the operator set no secret', () => {
     const prev = process.env.YTAPI_SECRET;
     delete process.env.YTAPI_SECRET;

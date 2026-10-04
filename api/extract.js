@@ -21,9 +21,32 @@
  * no m3u8 playlists, no cipher-only entries).
  */
 
-const { Innertube } = require('youtubei.js');
-
 const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED_PLAYER'];
+
+// youtubei.js v18 is pure ESM. require(esm) works on Node >= 22.12 (our
+// engines pin), but the import is done LAZILY so that a load failure
+// becomes a 502 JSON answer (visible in the response) instead of a cold
+// FUNCTION_INVOCATION_FAILED crash (visible nowhere).
+let _Innertube = null;
+let _loadError = null;
+
+function loadInnertube() {
+  if (_Innertube) return _Innertube;
+  if (_loadError) throw _loadError;
+  try {
+    // eslint-disable-next-line global-require, import/no-dynamic-require
+    _Innertube = require('youtubei.js').Innertube;
+  } catch (e) {
+    _loadError = e;
+    throw e;
+  }
+  if (typeof _Innertube !== 'function') {
+    const e = new Error('youtubei.js did not export Innertube');
+    _loadError = e;
+    throw e;
+  }
+  return _Innertube;
+}
 
 function videoIdOf(raw) {
   if (typeof raw !== 'string') return null;
@@ -157,8 +180,8 @@ let sessionPromise = null;
 async function getSession() {
   if (!sessionPromise) {
     sessionPromise = (async () => {
-      const { Innertube: IT } = { Innertube };
-      return IT.create({
+      const Innertube = loadInnertube();
+      return Innertube.create({
         cookie: cookiesToHeader(process.env.YOUTUBE_COOKIES),
         retrieve_player: true,
       });
@@ -243,37 +266,72 @@ async function readJson(req) {
   }
 }
 
+function send(res, status, obj) {
+  res.statusCode = status;
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify(obj));
+}
+
 async function handler(req, res) {
-  if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ ok: false, error: 'method', detail: 'POST only' }));
-    return;
-  }
-  if (!checkAuth(req)) {
-    res.statusCode = 401;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ ok: false, error: 'auth', detail: 'Unauthorized' }));
-    return;
-  }
-  const body = await readJson(req);
-  const id = videoIdOf(body && body.url);
-  if (!id) {
-    res.statusCode = 400;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ ok: false, error: 'url', detail: 'Provide a YouTube watch/shorts/share URL.' }));
-    return;
-  }
+  // Nothing in here may throw uncaught: an uncaught throw is a
+  // FUNCTION_INVOCATION_FAILED with zero diagnostics. Every failure
+  // below answers JSON (and logs, for Vercel Runtime Logs).
   try {
-    const { data, client } = await extractVideo(id);
-    res.statusCode = 200;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ ok: true, data, client }));
+    if (req.method === 'GET') {
+      let youtubei = 'ok';
+      try {
+        loadInnertube();
+      } catch (e) {
+        youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
+      }
+      send(res, 200, {
+        ok: true,
+        service: 'toolz-ytapi',
+        node: process.version,
+        youtubei,
+        cookies: Boolean((process.env.YOUTUBE_COOKIES || '').trim()),
+        auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
+      });
+      return;
+    }
+    if (req.method !== 'POST') {
+      send(res, 405, { ok: false, error: 'method', detail: 'POST only' });
+      return;
+    }
+    if (!checkAuth(req)) {
+      send(res, 401, { ok: false, error: 'auth', detail: 'Unauthorized' });
+      return;
+    }
+    const body = await readJson(req);
+    const id = videoIdOf(body && body.url);
+    if (!id) {
+      send(res, 400, { ok: false, error: 'url', detail: 'Provide a YouTube watch/shorts/share URL.' });
+      return;
+    }
+    try {
+      const { data, client } = await extractVideo(id);
+      send(res, 200, { ok: true, data, client });
+    } catch (e) {
+      console.error('[ytapi] extract failed:', (e && e.message) || e);
+      const transient = !e.code || e.code === 'failed';
+      send(res, transient ? 502 : 422, {
+        ok: false,
+        error: e.code || 'failed',
+        detail: String((e && e.message) || e).slice(0, 300),
+      });
+    }
   } catch (e) {
-    const transient = !e.code || e.code === 'failed';
-    res.statusCode = transient ? 502 : 422;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ ok: false, error: e.code || 'failed', detail: String((e && e.message) || e).slice(0, 300) }));
+    console.error('[ytapi] handler crash:', (e && e.stack) || e);
+    try {
+      send(res, 500, {
+        ok: false,
+        error: 'crash',
+        detail: String((e && e.message) || e).slice(0, 300),
+      });
+    } catch {
+      res.statusCode = 500;
+      res.end('{"ok":false,"error":"crash"}');
+    }
   }
 }
 

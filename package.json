@@ -4,8 +4,9 @@
   "private": true,
   "description": "YouTube extraction microservice for toolz-downloadz-api: youtubei.js (native signature deciphering) + operator cookies. Deployed on Vercel (Node).",
   "license": "GPL-3.0-only",
+  "type": "commonjs",
   "engines": {
-    "node": ">=20"
+    "node": "22.x"
   },
   "scripts": {
     "test": "node --test tests/test_ytapi.mjs",
