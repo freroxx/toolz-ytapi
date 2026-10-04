@@ -310896,7 +310896,8 @@ installJsdomShim({
   fsMod: _fsMod,
   readCss: () => _origReadFileSync(_pathMod.join(__dirname, "_vendor", "default-stylesheet.css"))
 });
-var CLIENTS2 = ["IOS", "ANDROID", "WEB_EMBEDDED"];
+var CLIENTS_PLAIN = ["IOS", "ANDROID", "TV", "WEB_EMBEDDED"];
+var CLIENTS_TOKENED = ["MWEB", "WEB_EMBEDDED"];
 var _Innertube = null;
 var _loadPromise = null;
 async function loadInnertube() {
@@ -311083,9 +311084,9 @@ async function extractVideo(videoId) {
   const visitorData = yt2.session?.context?.client?.visitorData || null;
   console.error(`[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}\u2026`);
   const attempts = [];
-  const runPass = async (token, suffix) => {
+  const runPass = async (token, suffix, clients) => {
     const withToken = token ? { po_token: token } : {};
-    for (const client of CLIENTS2) {
+    for (const client of clients) {
       const tag = `${client}${suffix}`;
       let info2 = null;
       try {
@@ -311115,7 +311116,7 @@ async function extractVideo(videoId) {
     }
     return null;
   };
-  const plain = await runPass(null, "");
+  const plain = await runPass(null, "", CLIENTS_PLAIN);
   if (plain) return plain;
   let poToken = null;
   let mintErr = null;
@@ -311135,7 +311136,7 @@ async function extractVideo(videoId) {
     `[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}\u2026` : "no"}` + (mintErr ? ` mintErr=${mintErr}` : "")
   );
   if (poToken) {
-    const tokened = await runPass(poToken, "(pot)");
+    const tokened = await runPass(poToken, "(pot)", CLIENTS_TOKENED);
     if (tokened) return tokened;
   }
   const err2 = new Error(
@@ -311253,7 +311254,8 @@ async function handler(req, res) {
 }
 module.exports = handler;
 module.exports._internals = {
-  CLIENTS: CLIENTS2,
+  CLIENTS_PLAIN,
+  CLIENTS_TOKENED,
   videoIdOf,
   cookiesToHeader,
   formatRow,

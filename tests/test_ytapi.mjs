@@ -4,7 +4,7 @@ import handler from '../api/extract.js';
 import minterPkg from '../lib/minter.js';
 
 const {
-  CLIENTS, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
+  CLIENTS_PLAIN, CLIENTS_TOKENED, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
   fetchPoToken, extractVideo, _deps, _resetState,
 } = handler._internals;
 
@@ -214,8 +214,11 @@ describe('fetchPoToken', () => {
 });
 
 describe('CLIENTS', () => {
-  it('uses only youtubei.js-valid client keys (invalid names throw at runtime)', () => {
-    assert.deepEqual(CLIENTS, ['IOS', 'ANDROID', 'WEB_EMBEDDED']);
+  it('pins docs-ordered rotations; tokens only on Web-family clients', () => {
+    assert.deepEqual(CLIENTS_PLAIN, ['IOS', 'ANDROID', 'TV', 'WEB_EMBEDDED']);
+    assert.deepEqual(CLIENTS_TOKENED, ['MWEB', 'WEB_EMBEDDED']);
+    for (const c of CLIENTS_TOKENED) assert.ok(['MWEB', 'WEB', 'WEB_EMBEDDED'].includes(c));
+    for (const c of CLIENTS_PLAIN) assert.ok(!['MWEB'].includes(c));
   });
 });
 
@@ -242,6 +245,7 @@ describe('extractVideo', () => {
     stubSession((client) => {
       if (client === 'IOS') return emptyInfo('LOGIN_REQUIRED');
       if (client === 'ANDROID') return emptyInfo('OK'); // OK but cipher-only
+      if (client === 'TV') return emptyInfo('OK'); // OK but cipher-only
       return new Error('Invalid client: WEB_EMBEDDED');
     });
     try {
@@ -249,6 +253,7 @@ describe('extractVideo', () => {
         assert.match(e.message, /\[pot=no\]/);
         assert.match(e.message, /IOS: LOGIN_REQUIRED \(denied\)/);
         assert.match(e.message, /ANDROID: no direct URLs/);
+        assert.match(e.message, /TV: no direct URLs/);
         assert.match(e.message, /WEB_EMBEDDED: transport/);
         return true;
       });
@@ -306,7 +311,7 @@ describe('extractVideo', () => {
       getBasicInfo: async (id, opts) => {
         calls += 1;
         seenOpts.push({ ...opts });
-        if (calls <= 3) {
+        if (calls <= 4) {
           return {
             playability_status: { status: 'OK', reason: '' },
             streaming_data: { formats: [], adaptive_formats: [] },
@@ -326,11 +331,11 @@ describe('extractVideo', () => {
     try {
       const { data, client } = await extractVideo('WKfZZvSVAjs');
       assert.equal(data.formats.length, 1);
-      assert.equal(client, 'IOS');
+      assert.equal(client, 'MWEB');
       assert.equal(seenBinding, 'VISITOR123'); // minted against the requesting visitor
       assert.ok(!('po_token' in seenOpts[0])); // tokenless pass first
-      assert.equal(seenOpts[3].po_token, 'VIDTOKEN'); // token attached per-request
-      assert.equal(seenOpts[3].client, 'IOS');
+      assert.equal(seenOpts[4].po_token, 'VIDTOKEN'); // token attached per-request, web-family only
+      assert.equal(seenOpts[4].client, 'MWEB');
     } finally {
       _resetState();
     }

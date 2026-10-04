@@ -35,7 +35,11 @@ installJsdomShim({
   readCss: () => _origReadFileSync(_pathMod.join(__dirname, '_vendor', 'default-stylesheet.css')),
 });
 
-const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED'];
+const CLIENTS_PLAIN = ['IOS', 'ANDROID', 'TV', 'WEB_EMBEDDED'];
+// PO tokens from BotGuard are Web-platform: per the yt-dlp PO Token Guide
+// they cannot be honored on Android/iOS requests. Tokened attempts run ONLY
+// on Web-family clients (wiki TL;DR: mweb client + PO token).
+const CLIENTS_TOKENED = ['MWEB', 'WEB_EMBEDDED'];
 
 // youtubei.js v18 is pure ESM and uses top-level await, so require() can
 // never load it (even on Node 22) — dynamic import() is mandatory. The
@@ -266,11 +270,12 @@ async function extractVideo(videoId) {
   console.error(`[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}…`);
   const attempts = [];
   // Two passes: tokenless first (a bad token can poison an otherwise good
-  // request into a 400), tokened second. First success wins; failures
-  // accumulate across both passes for one decisive error.
-  const runPass = async (token, suffix) => {
+  // request into a 400), tokened second — tokened ONLY on Web-family
+  // clients (platform rule). First success wins; failures accumulate
+  // across both passes for one decisive error.
+  const runPass = async (token, suffix, clients) => {
     const withToken = token ? { po_token: token } : {};
-    for (const client of CLIENTS) {
+    for (const client of clients) {
       const tag = `${client}${suffix}`;
       let info = null;
       try {
@@ -300,7 +305,7 @@ async function extractVideo(videoId) {
     }
     return null;
   };
-  const plain = await runPass(null, '');
+  const plain = await runPass(null, '', CLIENTS_PLAIN);
   if (plain) return plain;
   let poToken = null;
   let mintErr = null;
@@ -321,7 +326,7 @@ async function extractVideo(videoId) {
     (mintErr ? ` mintErr=${mintErr}` : ''),
   );
   if (poToken) {
-    const tokened = await runPass(poToken, '(pot)');
+    const tokened = await runPass(poToken, '(pot)', CLIENTS_TOKENED);
     if (tokened) return tokened;
   }
   const err = new Error(
@@ -448,7 +453,8 @@ async function handler(req, res) {
 
 module.exports = handler;
 module.exports._internals = {
-  CLIENTS,
+  CLIENTS_PLAIN,
+  CLIENTS_TOKENED,
   videoIdOf,
   cookiesToHeader,
   formatRow,
