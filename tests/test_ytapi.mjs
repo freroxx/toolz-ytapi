@@ -1,0 +1,133 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import handler from '../api/extract.js';
+
+const {
+  videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
+} = handler._internals;
+
+describe('videoIdOf', () => {
+  it('parses watch/shorts/share/embed/live', () => {
+    assert.equal(videoIdOf('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    assert.equal(videoIdOf('https://youtu.be/dQw4w9WgXcQ?t=10'), 'dQw4w9WgXcQ');
+    assert.equal(videoIdOf('https://www.youtube.com/shorts/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    assert.equal(videoIdOf('https://www.youtube.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    assert.equal(videoIdOf('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    assert.equal(videoIdOf('https://music.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  });
+  it('rejects non-youtube and malformed', () => {
+    assert.equal(videoIdOf('https://vimeo.com/123456'), null);
+    assert.equal(videoIdOf('https://www.youtube.com/playlist?list=PL1'), null);
+    assert.equal(videoIdOf('garbage'), null);
+    assert.equal(videoIdOf(null), null);
+  });
+});
+
+describe('cookiesToHeader', () => {
+  const raw = [
+    '# Netscape HTTP Cookie File',
+    '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc',
+    '.youtube.com\tTRUE\t/\tTRUE\t1\tOLD\tgone',
+    'malformed line',
+    '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tLOGIN_INFO\tdef:ghi',
+  ].join('\n');
+  it('joins live cookies, skips comments/expired/malformed', () => {
+    assert.equal(cookiesToHeader(raw), 'SID=abc; LOGIN_INFO=def:ghi');
+  });
+  it('handles empty input', () => {
+    assert.equal(cookiesToHeader(''), '');
+    assert.equal(cookiesToHeader(null), '');
+  });
+});
+
+describe('formatRow', () => {
+  it('keeps direct rows and flags audio', () => {
+    const v = formatRow({
+      url: 'https://r1/itag=137', itag: 137, mime_type: 'video/mp4; codecs="avc1.640028"',
+      width: 1920, height: 1080, bitrate: 4500000, has_video: true, has_audio: false,
+    });
+    assert.equal(v.itag, 137);
+    assert.equal(v.is_audio, false);
+    const a = formatRow({
+      url: 'https://r1/itag=140', itag: 140, mime_type: 'audio/mp4; codecs="mp4a.40.2"',
+      bitrate: 128000, has_video: false, has_audio: true,
+    });
+    assert.equal(a.is_audio, true);
+    assert.equal(a.has_audio, false);
+    const muxed = formatRow({
+      url: 'https://r1/itag=22', itag: 22, mime_type: 'video/mp4; codecs="avc1.64001F, mp4a.40.2"',
+      width: 1280, height: 720, has_video: true, has_audio: true,
+    });
+    assert.equal(muxed.has_audio, true);
+  });
+  it('drops playlists and url-less rows', () => {
+    assert.equal(formatRow({ url: 'https://r1/x.m3u8', mime_type: 'video/mp4' }), null);
+    assert.equal(formatRow({ mime_type: 'video/mp4', signature_cipher: 's=x' }), null);
+    assert.equal(formatRow(null), null);
+  });
+});
+
+describe('mapInfo', () => {
+  const info = {
+    streaming_data: {
+      formats: [
+        { url: 'https://r1/itag=22', itag: 22, mime_type: 'video/mp4; codecs="avc1.64001F, mp4a.40.2"', width: 1280, height: 720, bitrate: 2000000, quality_label: '720p', has_video: true, has_audio: true },
+      ],
+      adaptive_formats: [
+        { url: 'https://r1/itag=137', itag: 137, mime_type: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, bitrate: 4500000, quality_label: '1080p', has_video: true, has_audio: false },
+        { url: 'https://r1/itag=140', itag: 140, mime_type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, has_video: false, has_audio: true },
+      ],
+    },
+    basic_info: {
+      title: 'Never Gonna Give You Up',
+      author: 'Rick Astley',
+      duration: 213,
+      view_count: 100,
+      thumbnail: [{ url: 'https://i.ytimg.com/vi/x/hq.jpg', width: 480, height: 360 }],
+    },
+    captions: { caption_tracks: [{ base_url: 'https://yt/cap?lang=en', language_code: 'en' }] },
+  };
+  it('builds the API contract', () => {
+    const data = mapInfo(info, 'dQw4w9WgXcQ');
+    assert.equal(data.title, 'Never Gonna Give You Up');
+    assert.equal(data.uploader, 'Rick Astley');
+    assert.equal(data.duration, 213);
+    assert.equal(data.thumbnail, 'https://i.ytimg.com/vi/x/hq.jpg');
+    assert.equal(data.formats.length, 3);
+    assert.ok(data.formats.every((f) => f.url.startsWith('https://')));
+    assert.equal(data.captions.length, 1);
+  });
+  it('degrades honestly on thin input', () => {
+    const data = mapInfo({}, 'x');
+    assert.equal(data.title, 'YouTube video x');
+    assert.deepEqual(data.formats, []);
+    assert.ok(data.thumbnail.includes('/x/maxresdefault.jpg'));
+  });
+});
+
+describe('playabilityError', () => {
+  it('maps bot-wall, age, region, private', () => {
+    assert.equal(playabilityError({ status: 'LOGIN_REQUIRED', reason: 'confirm you are not a bot' }).error, 'login');
+    assert.equal(playabilityError({ status: 'AGE_VERIFICATION_REQUIRED', reason: 'x' }).error, 'age');
+    assert.equal(playabilityError({ status: 'UNPLAYABLE', reason: 'blocked in your country' }).error, 'region');
+    assert.equal(playabilityError({ status: 'UNPLAYABLE', reason: 'Private video' }).error, 'private');
+    assert.equal(playabilityError({ status: 'ERROR', reason: '' }).error, 'unavailable');
+  });
+});
+
+describe('checkAuth', () => {
+  it('opens only when the operator set no secret', () => {
+    const prev = process.env.YTAPI_SECRET;
+    delete process.env.YTAPI_SECRET;
+    assert.equal(checkAuth({ headers: {} }), true);
+    if (prev !== undefined) process.env.YTAPI_SECRET = prev;
+  });
+  it('compares bearer tokens', () => {
+    const prev = process.env.YTAPI_SECRET;
+    process.env.YTAPI_SECRET = 's3cr3t-value-123456789012345678';
+    assert.equal(checkAuth({ headers: { authorization: 'Bearer s3cr3t-value-123456789012345678' } }), true);
+    assert.equal(checkAuth({ headers: { authorization: 'Bearer wrong' } }), false);
+    assert.equal(checkAuth({ headers: {} }), false);
+    if (prev !== undefined) process.env.YTAPI_SECRET = prev; else delete process.env.YTAPI_SECRET;
+  });
+});

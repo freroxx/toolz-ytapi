@@ -1,0 +1,288 @@
+/**
+ * toolz-ytapi — YouTube extraction microservice (Node + youtubei.js).
+ *
+ * Why this exists alongside yt-dlp: Python yt-dlp on serverless cannot
+ * decipher ciphered streams (no JS runtime) and increasingly needs PO
+ * tokens. youtubei.js deciphers signatures natively in JS and, combined
+ * with operator cookies (logged-in session trust), returns direct
+ * googlevideo URLs — the same recipe cobalt's reference backend uses
+ * ( Innertube + retrieve_player + cookie, IOS-first clients ).
+ *
+ * Contract (called server-to-server by toolz-downloadz-api):
+ *   POST /api/extract  { "url": "https://www.youtube.com/watch?v=..." }
+ *   -> 200 { ok:true, data: { meta..., formats: [FormatRow] } }
+ *   -> 422 { ok:false, error: unavailable|private|age|region|login|failed,
+ *            detail: "..." }
+ * Auth: Authorization: Bearer <YTAPI_SECRET>.
+ *
+ * FormatRow: { url, itag, mime, width, height, bitrate, content_length,
+ *              quality_label, fps, is_audio }
+ * Only rows WITH direct URLs are returned (honesty rule shared with the API:
+ * no m3u8 playlists, no cipher-only entries).
+ */
+
+const { Innertube } = require('youtubei.js');
+
+const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED_PLAYER'];
+
+function videoIdOf(raw) {
+  if (typeof raw !== 'string') return null;
+  let u;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  const host = (u.hostname || '').toLowerCase();
+  const yt = host === 'youtube.com' || host.endsWith('.youtube.com') ||
+    host === 'youtu.be' || host.endsWith('.youtu.be') ||
+    host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
+  if (!yt) return null;
+  if (host === 'youtu.be' || host.endsWith('.youtu.be')) {
+    const seg = (u.pathname || '').split('/').filter(Boolean)[0] || '';
+    return /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
+  }
+  const m = (u.pathname || '').match(/^\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/);
+  if (m) return m[1];
+  const v = u.searchParams.get('v');
+  return v && /^[a-zA-Z0-9_-]{11}$/.test(v) ? v : null;
+}
+
+/** Netscape cookies.txt -> "a=b; c=d" header (expired entries skipped). */
+function cookiesToHeader(netscape) {
+  const now = Date.now() / 1000;
+  return String(netscape || '')
+    .split('\n')
+    .filter((l) => l && !l.startsWith('#'))
+    .map((l) => l.split('\t'))
+    .filter((p) => p.length >= 7)
+    .filter((p) => {
+      const exp = Number(p[4]);
+      return !Number.isFinite(exp) || exp === 0 || exp > now;
+    })
+    .map((p) => `${p[5]}=${p[6].trim()}`)
+    .join('; ');
+}
+
+function text(node) {
+  if (node == null) return null;
+  if (typeof node === 'string') return node || null;
+  if (typeof node.text === 'string') return node.text || null;
+  try {
+    const s = String(node);
+    return s && s !== '[object Object]' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+function bestThumb(thumbs) {
+  const list = Array.isArray(thumbs) ? thumbs : [];
+  const usable = list.filter((t) => t && typeof t.url === 'string' && t.url.startsWith('http'));
+  usable.sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
+  return (usable[0] && usable[0].url) || null;
+}
+
+function formatRow(f) {
+  if (!f || typeof f.url !== 'string' || !f.url.startsWith('http')) return null;
+  if (/\.m3u8($|\?)/.test(f.url)) return null; // playlists, not files
+  const mime = f.mime_type || f.mimeType || '';
+  const isAudio = Boolean(!f.has_video && f.has_audio) || /^audio\//.test(mime);
+  return {
+    url: f.url,
+    itag: f.itag ?? null,
+    mime,
+    width: f.width ?? null,
+    height: f.height ?? null,
+    bitrate: f.bitrate ?? f.average_bitrate ?? null,
+    content_length: f.content_length ?? null,
+    quality_label: f.quality_label || f.quality || null,
+    fps: f.fps ?? null,
+    is_audio: isAudio,
+    // Progressive rows carry sound; adaptive video rows don't. The API and
+    // UI use this to separate "with sound" from "video-only" honestly.
+    has_audio: isAudio ? false : (f.has_audio ?? null),
+  };
+}
+
+function mapInfo(info, videoId) {
+  const sd = info.streaming_data || {};
+  const rows = [...(sd.formats || []), ...(sd.adaptive_formats || sd.adaptiveFormats || [])]
+    .map(formatRow)
+    .filter(Boolean);
+  const basic = info.basic_info || {};
+  const thumbs = basic.thumbnail;
+  const list = Array.isArray(thumbs) ? thumbs : (thumbs && thumbs.thumbnails) || [];
+  return {
+    video_id: videoId,
+    title: text(basic.title) || `YouTube video ${videoId}`,
+    uploader: text(basic.author) || null,
+    uploader_url: (basic.channel && basic.channel.url) || basic.author_url || null,
+    thumbnail: bestThumb(list) || `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`,
+    duration: Number(basic.duration) || null,
+    view_count: basic.view_count ?? basic.viewCount ?? null,
+    like_count: (() => { const v = basic.like_count ?? basic.likeCount; return typeof v === 'number' ? v : null; })(),
+    comment_count: null,
+    upload_date: basic.upload_date || basic.publish_date || null,
+    description: (typeof basic.short_description === 'string' && basic.short_description.slice(0, 400)) || null,
+    captions: (info.captions && (info.captions.caption_tracks || info.captions.captionTracks || []) || [])
+      .filter((c) => c && (c.base_url || c.baseUrl))
+      .map((c) => ({ lang: c.language_code || c.languageCode || 'und', baseUrl: c.base_url || c.baseUrl })),
+    formats: rows,
+  };
+}
+
+function playabilityError(playability) {
+  const status = playability && playability.status;
+  const reason = (playability && (playability.reason || '')) || '';
+  const lower = reason.toLowerCase();
+  if (status === 'LOGIN_REQUIRED') {
+    if (/bot/.test(lower)) return { error: 'login', detail: 'YouTube demanded sign-in (bot wall).' };
+    if (/age|inappropriate/.test(lower)) return { error: 'age', detail: reason.slice(0, 160) };
+    return { error: 'login', detail: reason.slice(0, 160) || 'Login required.' };
+  }
+  if (status === 'AGE_VERIFICATION_REQUIRED') return { error: 'age', detail: reason.slice(0, 160) };
+  if (status === 'UNPLAYABLE') {
+    if (/country|region|blocked/.test(lower)) return { error: 'region', detail: reason.slice(0, 160) };
+    if (/private/.test(lower)) return { error: 'private', detail: reason.slice(0, 160) };
+    return { error: 'unavailable', detail: reason.slice(0, 160) || 'Unplayable.' };
+  }
+  if (/private/.test(lower)) return { error: 'private', detail: reason.slice(0, 160) };
+  return { error: 'unavailable', detail: reason.slice(0, 200) || `Playability: ${status || 'unknown'}.` };
+}
+
+// One Innertube session per warm lambda (session is not video-bound).
+let sessionPromise = null;
+
+async function getSession() {
+  if (!sessionPromise) {
+    sessionPromise = (async () => {
+      const { Innertube: IT } = { Innertube };
+      return IT.create({
+        cookie: cookiesToHeader(process.env.YOUTUBE_COOKIES),
+        retrieve_player: true,
+      });
+    })().catch((e) => {
+      sessionPromise = null;
+      throw e;
+    });
+  }
+  return sessionPromise;
+}
+
+async function decipherMissing(info, session) {
+  const sd = info.streaming_data || {};
+  const all = [...(sd.formats || []), ...(sd.adaptive_formats || sd.adaptiveFormats || [])];
+  const player = session && session.player;
+  for (const f of all) {
+    if ((!f.url || !f.url.startsWith('http')) && typeof f.decipher === 'function' && player) {
+      try {
+        const url = await f.decipher(player);
+        if (url && url.startsWith('http')) f.url = url;
+      } catch {
+        /* keep undeciphered; filtered by mapper */
+      }
+    }
+  }
+  return info;
+}
+
+async function extractVideo(videoId) {
+  const yt = await getSession();
+  let lastErr = null;
+  for (const client of CLIENTS) {
+    let info = null;
+    try {
+      info = await yt.getBasicInfo(videoId, { client });
+    } catch (e) {
+      lastErr = e;
+      continue;
+    }
+    const status = info && info.playability_status && info.playability_status.status;
+    if (status !== 'OK') {
+      lastErr = new Error(`client ${client}: ${status}`);
+      if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
+      const mapped = playabilityError(info.playability_status);
+      const err = new Error(mapped.detail);
+      err.code = mapped.error;
+      throw err;
+    }
+    await decipherMissing(info, yt.session || yt);
+    const data = mapInfo(info, videoId);
+    if (!data.formats.length) {
+      lastErr = new Error(`client ${client}: no direct stream URLs`);
+      continue;
+    }
+    return { data, client };
+  }
+  const err = new Error(
+    `No client returned direct streams. Last: ${(lastErr && lastErr.message) || 'unknown'}`,
+  );
+  err.code = 'failed';
+  throw err;
+}
+
+function checkAuth(req) {
+  const secret = (process.env.YTAPI_SECRET || '').trim();
+  if (!secret) return true; // open only when the operator never set one
+  const header = req.headers && (req.headers.authorization || req.headers.Authorization);
+  const token = String(header || '').replace(/^Bearer\s+/i, '').trim();
+  if (token.length !== secret.length) return false;
+  let diff = 0;
+  for (let i = 0; i < token.length; i++) diff |= token.charCodeAt(i) ^ secret.charCodeAt(i);
+  return diff === 0;
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  } catch {
+    return null;
+  }
+}
+
+async function handler(req, res) {
+  if (req.method !== 'POST') {
+    res.statusCode = 405;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: false, error: 'method', detail: 'POST only' }));
+    return;
+  }
+  if (!checkAuth(req)) {
+    res.statusCode = 401;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: false, error: 'auth', detail: 'Unauthorized' }));
+    return;
+  }
+  const body = await readJson(req);
+  const id = videoIdOf(body && body.url);
+  if (!id) {
+    res.statusCode = 400;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: false, error: 'url', detail: 'Provide a YouTube watch/shorts/share URL.' }));
+    return;
+  }
+  try {
+    const { data, client } = await extractVideo(id);
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: true, data, client }));
+  } catch (e) {
+    const transient = !e.code || e.code === 'failed';
+    res.statusCode = transient ? 502 : 422;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ ok: false, error: e.code || 'failed', detail: String((e && e.message) || e).slice(0, 300) }));
+  }
+}
+
+module.exports = handler;
+module.exports._internals = {
+  videoIdOf,
+  cookiesToHeader,
+  formatRow,
+  mapInfo,
+  playabilityError,
+  checkAuth,
+};
