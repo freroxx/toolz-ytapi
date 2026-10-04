@@ -138,6 +138,7 @@ describe('handler', () => {
     const j = JSON.parse(res.body);
     assert.equal(j.service, 'toolz-ytapi');
     assert.equal(j.youtubei, 'ok'); // real lib loads in-process
+    assert.ok(['warm', 'cold', 'unavailable'].includes(j.minter));
     assert.match(j.node, /^v\d+/);
   });
   it('rejects non-POST methods', async () => {

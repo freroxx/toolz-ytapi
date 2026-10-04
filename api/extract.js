@@ -346,6 +346,12 @@ async function handler(req, res) {
       } catch (e) {
         youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
       }
+      let minter = 'cold';
+      try {
+        minter = require('../lib/minter').minterStatus();
+      } catch {
+        minter = 'unavailable';
+      }
       send(res, 200, {
         ok: true,
         service: 'toolz-ytapi',
@@ -353,7 +359,7 @@ async function handler(req, res) {
         youtubei,
         cookies: Boolean((process.env.YOUTUBE_COOKIES || '').trim()),
         auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
-        pot: Boolean((process.env.POT_SERVER || '').trim()),
+        minter,
       });
       return;
     }
