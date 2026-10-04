@@ -173,39 +173,36 @@ describe('handler', () => {
 });
 
 describe('fetchPoToken', () => {
-  it('mints per-video tokens against the configured server', async () => {
-    const prev = process.env.POT_SERVER;
-    process.env.POT_SERVER = 'https://pot.example';
+  it('mints in-process against the given binding (no token server involved)', async () => {
     let seen = null;
-    _deps.fetchFn = async (url, opts) => {
-      seen = { url, body: JSON.parse(opts.body) };
-      return { ok: true, json: async () => ({ poToken: 'TOKEN123' }) };
+    _deps.mintPoToken = async (binding) => {
+      seen = binding;
+      return 'TOKEN123';
     };
     try {
-      assert.equal(await fetchPoToken('WKfZZvSVAjs'), 'TOKEN123');
-      assert.equal(seen.url, 'https://pot.example/get_pot');
-      assert.equal(seen.body.content_binding, 'WKfZZvSVAjs');
+      assert.equal(await fetchPoToken('VISITOR123'), 'TOKEN123');
+      assert.equal(seen, 'VISITOR123');
     } finally {
       _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
     }
   });
-  it('returns null without a server, on HTTP errors, and on transport failure', async () => {
-    const prev = process.env.POT_SERVER;
+  it('returns null when minting throws (best-effort, never fatal)', async () => {
+    _deps.mintPoToken = async () => { throw new Error('bg exploded'); };
     try {
-      delete process.env.POT_SERVER;
-      let called = false;
-      _deps.fetchFn = async () => { called = true; return { ok: true, json: async () => ({}) }; };
-      assert.equal(await fetchPoToken('x'), null);
-      assert.equal(called, false);
-      process.env.POT_SERVER = 'https://pot.example';
-      _deps.fetchFn = async () => ({ ok: false, status: 500 });
-      assert.equal(await fetchPoToken('x'), null);
-      _deps.fetchFn = async () => { throw new Error('down'); };
-      assert.equal(await fetchPoToken('x'), null);
+      assert.equal(await fetchPoToken('VISITOR123'), null);
     } finally {
       _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
+    }
+  });
+  it('needs no POT_SERVER env (minting is co-located)', async () => {
+    const prev = process.env.POT_SERVER;
+    delete process.env.POT_SERVER;
+    _deps.mintPoToken = async () => 'TOKEN123';
+    try {
+      assert.equal(await fetchPoToken('VISITOR123'), 'TOKEN123');
+    } finally {
+      _resetState();
+      if (prev !== undefined) process.env.POT_SERVER = prev;
     }
   });
 });
@@ -235,6 +232,7 @@ describe('extractVideo', () => {
   it('aggregates per-client outcomes instead of masking them', async () => {
     const prev = process.env.POT_SERVER;
     delete process.env.POT_SERVER;
+    _deps.mintPoToken = async () => null; // tokenless-only scenario
     stubSession((client) => {
       if (client === 'IOS') return emptyInfo('LOGIN_REQUIRED');
       if (client === 'ANDROID') return emptyInfo('OK'); // OK but cipher-only
@@ -290,14 +288,12 @@ describe('extractVideo', () => {
     };
   }
   it('tries tokenless first, then tokened: tokened wins', async () => {
-    const prev = process.env.POT_SERVER;
-    process.env.POT_SERVER = 'https://pot.example';
     let seenBinding = null;
     const seenOpts = [];
     let calls = 0;
-    _deps.fetchFn = async (url, opts) => {
-      seenBinding = JSON.parse(opts.body).content_binding;
-      return { ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) };
+    _deps.mintPoToken = async (binding) => {
+      seenBinding = binding;
+      return 'VIDTOKEN';
     };
     _deps.sessionFactory = async () => ({
       session: { context: { client: { visitorData: 'VISITOR123' } } },
@@ -331,14 +327,11 @@ describe('extractVideo', () => {
       assert.equal(seenOpts[3].client, 'IOS');
     } finally {
       _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
     }
   });
   it('skips minting entirely when tokenless succeeds', async () => {
-    const prev = process.env.POT_SERVER;
-    process.env.POT_SERVER = 'https://pot.example';
     let minted = false;
-    _deps.fetchFn = async () => { minted = true; return { ok: true, json: async () => ({ poToken: 'X' }) }; };
+    _deps.mintPoToken = async () => { minted = true; return 'X'; };
     _deps.sessionFactory = async () => goodSession(() => {});
     try {
       const { data } = await extractVideo('dQw4w9WgXcQ');
@@ -346,16 +339,13 @@ describe('extractVideo', () => {
       assert.equal(minted, false);
     } finally {
       _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
     }
   });
   it('falls back to videoId binding when the session has no visitor', async () => {
-    const prev = process.env.POT_SERVER;
-    process.env.POT_SERVER = 'https://pot.example';
     let seenBinding = null;
-    _deps.fetchFn = async (url, opts) => {
-      seenBinding = JSON.parse(opts.body).content_binding;
-      return { ok: true, json: async () => ({ poToken: 'VIDTOKEN' }) };
+    _deps.mintPoToken = async (binding) => {
+      seenBinding = binding;
+      return 'VIDTOKEN';
     };
     _deps.sessionFactory = async () => ({
       session: {},
@@ -370,7 +360,6 @@ describe('extractVideo', () => {
       assert.equal(seenBinding, 'WKfZZvSVAjs');
     } finally {
       _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev; else delete process.env.POT_SERVER;
     }
   });
 });

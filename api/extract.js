@@ -175,36 +175,31 @@ function playabilityError(playability) {
   return { error: 'unavailable', detail: reason.slice(0, 200) || `Playability: ${status || 'unknown'}.` };
 }
 
-// One Innertube session per warm lambda (sessions aren't video-bound) —
-// EXCEPT when a per-video PO token is used: tokens are minted for one
-// content_binding, so a tokened session is built fresh per extraction.
+// One Innertube session per warm lambda (sessions aren't video-bound).
+// PO tokens attach per-request (getBasicInfo accepts { client, po_token }),
+// minted in-process against this session's own visitorData.
 let sessionPromise = null;
 
-// Test seam: stub network/session creation in unit tests.
+// Test seam: stub network/session/minting in unit tests.
 const _deps = {
   fetchFn: (...args) => fetch(...args),
-  sessionFactory: null, // (cookieHeader, poToken|null) => Promise<Innertube>
+  sessionFactory: null, // (cookieHeader) => Promise<Innertube>
+  mintPoToken: (binding) => require('../lib/minter').mintPoToken(binding),
 };
 
-async function fetchPoToken(videoId) {
-  const base = (process.env.POT_SERVER || '').trim().replace(/\/$/, '');
-  if (!base) return null;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+async function fetchPoToken(binding) {
+  // In-process minting (lib/minter): same lambda mints and redeems, so the
+  // egress IP matches by construction. Best-effort with a hard cap — a slow
+  // or failed mint must never block tokenless extraction of unwalled videos.
+  const attempt = _deps.mintPoToken(binding);
+  attempt.catch(() => {}); // loser of the race below must not reject unhandled
   try {
-    const res = await _deps.fetchFn(`${base}/get_pot`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content_binding: videoId }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return null;
-    const body = await res.json();
-    return (body && body.poToken) || null;
+    return await Promise.race([
+      attempt,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('mint timeout')), 30000)),
+    ]);
   } catch {
-    return null; // token server down/slow: fall back to tokenless (works for unwalled videos)
-  } finally {
-    clearTimeout(timer);
+    return null;
   }
 }
 
@@ -419,5 +414,11 @@ module.exports._internals = {
     sessionPromise = null;
     _deps.fetchFn = (...args) => fetch(...args);
     _deps.sessionFactory = null;
+    _deps.mintPoToken = (binding) => require('../lib/minter').mintPoToken(binding);
+    try {
+      require('../lib/minter')._resetMinter();
+    } catch {
+      /* minter lib unavailable in this context */
+    }
   },
 };
