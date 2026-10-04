@@ -21,6 +21,20 @@
  * no m3u8 playlists, no cipher-only entries).
  */
 
+// --- jsdom asset shim (mirrors toolz-pot; must run before jsdom loads) ---
+// Bundled jsdom resolves its default stylesheet to a path that doesn't
+// exist on Lambda. Serve the vendored copy from memory.
+const _pathMod = require('node:path');
+const _fsMod = require('node:fs');
+const { installJsdomShim } = require('../lib/jsdom-shim');
+// Capture the original BEFORE patching: the vendor read must not route
+// back through the intercept (infinite recursion if the file is missing).
+const _origReadFileSync = _fsMod.readFileSync.bind(_fsMod);
+installJsdomShim({
+  fsMod: _fsMod,
+  readCss: () => _origReadFileSync(_pathMod.join(__dirname, '_vendor', 'default-stylesheet.css')),
+});
+
 const CLIENTS = ['IOS', 'ANDROID', 'WEB_EMBEDDED'];
 
 // youtubei.js v18 is pure ESM and uses top-level await, so require() can

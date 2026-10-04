@@ -32,6 +32,39 @@ var __toESM = (mod2, isNodeMode, target) => (target = mod2 != null ? __create(__
 ));
 var __toCommonJS = (mod2) => __copyProps(__defProp({}, "__esModule", { value: true }), mod2);
 
+// lib/jsdom-shim.js
+var require_jsdom_shim = __commonJS({
+  "lib/jsdom-shim.js"(exports2, module2) {
+    function shouldIntercept(filePath) {
+      return typeof filePath === "string" && filePath.endsWith("default-stylesheet.css");
+    }
+    function installJsdomShim2({ fsMod, readCss }) {
+      if (!fsMod || typeof fsMod.readFileSync !== "function") {
+        throw new Error("jsdom shim needs fs.readFileSync");
+      }
+      let cached = null;
+      const original = fsMod.readFileSync.bind(fsMod);
+      const css = () => {
+        if (!cached) cached = readCss();
+        return cached;
+      };
+      fsMod.readFileSync = function patched(p2, ...rest) {
+        if (shouldIntercept(p2)) return css();
+        return original(p2, ...rest);
+      };
+      return () => {
+        fsMod.readFileSync = original;
+      };
+    }
+    function resolveJSDOM(loaded) {
+      const JSDOM = loaded && loaded.JSDOM || loaded && loaded.default && loaded.default.JSDOM || loaded && loaded.default;
+      if (typeof JSDOM !== "function") throw new Error("jsdom export shape unsupported (JSDOM is not a constructor)");
+      return JSDOM;
+    }
+    module2.exports = { installJsdomShim: installJsdomShim2, resolveJSDOM, shouldIntercept };
+  }
+});
+
 // node_modules/youtubei.js/dist/src/utils/Log.js
 var Log_exports = {};
 __export(Log_exports, {
@@ -310694,7 +310727,8 @@ var require_minter = __commonJS({
     var _lastMintError = null;
     function ensureDom() {
       if (_domInstalled) return;
-      const { JSDOM } = require_api2();
+      const { resolveJSDOM } = require_jsdom_shim();
+      const JSDOM = resolveJSDOM(require_api2());
       const { USER_AGENT: USER_AGENT2 } = (init_utils5(), __toCommonJS(utils_exports));
       const dom = new JSDOM(
         '<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>',
@@ -310854,6 +310888,14 @@ var require_minter = __commonJS({
 });
 
 // api/extract.js
+var _pathMod = require("node:path");
+var _fsMod = require("node:fs");
+var { installJsdomShim } = require_jsdom_shim();
+var _origReadFileSync = _fsMod.readFileSync.bind(_fsMod);
+installJsdomShim({
+  fsMod: _fsMod,
+  readCss: () => _origReadFileSync(_pathMod.join(__dirname, "_vendor", "default-stylesheet.css"))
+});
 var CLIENTS2 = ["IOS", "ANDROID", "WEB_EMBEDDED"];
 var _Innertube = null;
 var _loadPromise = null;

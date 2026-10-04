@@ -9,8 +9,8 @@
     "node": "22.x"
   },
   "scripts": {
-    "test": "node --test tests/test_ytapi.mjs tests/test_minter.mjs",
-    "build": "esbuild api/extract.js --bundle --platform=node --format=cjs --outfile=api/ytapi.cjs --external:canvas --log-level=warning && cp node_modules/jsdom/lib/jsdom/living/xhr/xhr-sync-worker.js api/xhr-sync-worker.js",
+    "test": "node --test tests/test_ytapi.mjs tests/test_minter.mjs tests/test_shim.mjs",
+    "build": "esbuild api/extract.js --bundle --platform=node --format=cjs --outfile=api/ytapi.cjs --external:canvas --log-level=warning && cp node_modules/jsdom/lib/jsdom/living/xhr/xhr-sync-worker.js api/xhr-sync-worker.js && cp node_modules/jsdom/lib/jsdom/browser/default-stylesheet.css api/_vendor/default-stylesheet.css",
     "dev": "node scripts/dev-server.js"
   },
   "dependencies": {

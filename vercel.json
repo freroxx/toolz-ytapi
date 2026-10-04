@@ -6,7 +6,7 @@
       "use": "@vercel/node",
       "config": {
         "maxDuration": 60,
-        "includeFiles": ["api/xhr-sync-worker.js"]
+        "includeFiles": ["api/xhr-sync-worker.js", "api/_vendor/default-stylesheet.css"]
       }
     }
   ],
