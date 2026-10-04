@@ -256,6 +256,10 @@ async function extractVideo(videoId) {
   const visitorData = yt.session?.context?.client?.visitorData || null;
   const poToken = await fetchPoToken(visitorData || videoId);
   const withToken = poToken ? { po_token: poToken } : {};
+  console.error(
+    `[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}… ` +
+    `pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}`,
+  );
   const attempts = [];
   for (const client of CLIENTS) {
     let info = null;
@@ -265,9 +269,11 @@ async function extractVideo(videoId) {
       attempts.push(`${client}: transport (${String((e && e.message) || e).slice(0, 80)})`);
       continue;
     }
-    const status = info && info.playability_status && info.playability_status.status;
+    const ps = info && info.playability_status;
+    const status = ps && ps.status;
+    const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
     if (status !== 'OK') {
-      attempts.push(`${client}: ${status || 'no-status'}`);
+      attempts.push(`${client}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
       if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
       const mapped = playabilityError(info.playability_status);
       const err = new Error(mapped.detail);
