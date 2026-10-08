@@ -6,7 +6,11 @@
       "use": "@vercel/node",
       "config": {
         "maxDuration": 60,
-        "includeFiles": ["api/xhr-sync-worker.js", "api/_vendor/default-stylesheet.css"]
+        "includeFiles": [
+          "api/xhr-sync-worker.js",
+          "api/_vendor/default-stylesheet.css",
+          "node_modules/ffmpeg-static/ffmpeg"
+        ]
       }
     }
   ],

@@ -65,6 +65,408 @@ var require_jsdom_shim = __commonJS({
   }
 });
 
+// lib/ticket.js
+var require_ticket = __commonJS({
+  "lib/ticket.js"(exports2, module2) {
+    var crypto3 = require("node:crypto");
+    function sign2(secret, body) {
+      return crypto3.createHmac("sha256", secret).update(body).digest("base64url");
+    }
+    function signTicket(secret, payload) {
+      if (!secret) throw new Error("ticket secret required");
+      const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+      return `${body}.${sign2(secret, body)}`;
+    }
+    function verifyTicket2(secret, ticket, nowSeconds = Date.now() / 1e3) {
+      if (!secret || typeof ticket !== "string") return null;
+      const dot = ticket.indexOf(".");
+      if (dot < 1 || dot === ticket.length - 1) return null;
+      const body = ticket.slice(0, dot);
+      const given = Buffer.from(ticket.slice(dot + 1));
+      const expected = Buffer.from(sign2(secret, body));
+      if (given.length !== expected.length || !crypto3.timingSafeEqual(given, expected)) return null;
+      let payload;
+      try {
+        payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+      } catch {
+        return null;
+      }
+      if (!payload || typeof payload !== "object") return null;
+      if (typeof payload.e !== "number" || payload.e <= nowSeconds) return null;
+      if (typeof payload.v !== "string" || !/^[a-zA-Z0-9_-]{11}$/.test(payload.v)) return null;
+      if (typeof payload.f !== "string" || !/^\d+(\+\d+)?$/.test(payload.f)) return null;
+      return payload;
+    }
+    module2.exports = { signTicket, verifyTicket: verifyTicket2 };
+  }
+});
+
+// lib/formats.js
+var require_formats = __commonJS({
+  "lib/formats.js"(exports2, module2) {
+    function containerOf(mime) {
+      const sub = String(mime || "").split(";")[0].split("/")[1];
+      return (sub || "").trim().toLowerCase();
+    }
+    function codecsOf(mime) {
+      const m3 = /codecs="([^"]+)"/.exec(String(mime || ""));
+      return m3 ? m3[1].split(",").map((s4) => s4.trim()) : [];
+    }
+    function familyRank(row) {
+      const container = containerOf(row.mime);
+      const codec = (codecsOf(row.mime)[0] || "").toLowerCase();
+      if (container === "mp4" && codec.startsWith("avc1")) return 3;
+      if (container === "webm" && codec.startsWith("vp9")) return 2;
+      if (codec.startsWith("av01")) return 1;
+      return 0;
+    }
+    var byBitrateDesc = (a3, b3) => (b3.bitrate || 0) - (a3.bitrate || 0);
+    var isOriginalAudio = (r5) => r5.is_audio && r5.is_original !== false && !r5.is_drc;
+    var isVideoOnly = (r5) => !r5.is_audio && r5.has_audio !== true && Number(r5.height) > 0;
+    var isProgressive = (r5) => !r5.is_audio && r5.has_audio === true;
+    function sizeOf(row) {
+      const n3 = Number(row.content_length);
+      return Number.isFinite(n3) && n3 > 0 ? n3 : null;
+    }
+    function buildMerged2(rows, { maxBytes = Infinity } = {}) {
+      const audios = rows.filter(isOriginalAudio);
+      const progressive = rows.filter(isProgressive);
+      const tiers = /* @__PURE__ */ new Map();
+      for (const v2 of rows.filter(isVideoOnly)) {
+        const key = `${v2.height}:${Number(v2.fps) > 30 ? "hfr" : "sfr"}`;
+        const cur = tiers.get(key);
+        if (!cur || familyRank(v2) > familyRank(cur) || familyRank(v2) === familyRank(cur) && (v2.bitrate || 0) > (cur.bitrate || 0)) {
+          tiers.set(key, v2);
+        }
+      }
+      const out = [];
+      for (const v2 of tiers.values()) {
+        const container = containerOf(v2.mime) === "webm" ? "webm" : "mp4";
+        const a3 = audios.filter((x4) => containerOf(x4.mime) === container).sort(byBitrateDesc)[0];
+        if (!a3) continue;
+        if (progressive.some((p2) => p2.height === v2.height) && !(Number(v2.fps) > 30)) continue;
+        const vs = sizeOf(v2);
+        const as = sizeOf(a3);
+        const total = vs && as ? vs + as : null;
+        if (total && total > maxBytes) continue;
+        out.push({
+          url: void 0,
+          format_id: `${v2.itag}+${a3.itag}`,
+          itag: `${v2.itag}+${a3.itag}`,
+          merged: true,
+          video_itag: v2.itag,
+          audio_itag: a3.itag,
+          mime: container === "webm" ? "video/webm" : "video/mp4",
+          width: v2.width ?? null,
+          height: v2.height ?? null,
+          fps: v2.fps ?? null,
+          quality_label: v2.quality_label || (v2.height ? `${v2.height}p` : null),
+          bitrate: (v2.bitrate || 0) + (a3.bitrate || 0) || null,
+          content_length: total,
+          is_audio: false,
+          has_audio: true
+        });
+      }
+      return out.sort((x4, y3) => (y3.height || 0) - (x4.height || 0) || (Number(y3.fps) || 0) - (Number(x4.fps) || 0));
+    }
+    function kindOf(row) {
+      if (row.merged) return "merged";
+      if (row.is_audio) return "audio";
+      return row.has_audio === true ? "progressive" : "video";
+    }
+    function publicRow2(row) {
+      const { url: _url, ...rest } = row;
+      return { ...rest, format_id: String(row.format_id ?? row.itag), kind: kindOf(row), ext: containerOf(row.mime) || null };
+    }
+    function resolvePlan2(rows, formatId, hint = {}) {
+      const byItag = (id) => rows.find((r5) => String(r5.itag) === String(id) && r5.url);
+      const pair = /^(\d+)\+(\d+)$/.exec(formatId);
+      if (pair) {
+        let v2 = byItag(pair[1]);
+        let a3 = byItag(pair[2]);
+        if ((!v2 || !a3) && Number(hint.height) > 0) {
+          const m3 = buildMerged2(rows).find((r5) => r5.height === Number(hint.height));
+          if (m3) {
+            v2 = byItag(m3.video_itag);
+            a3 = byItag(m3.audio_itag);
+          }
+        }
+        if (!v2 || !a3) return null;
+        return { kind: "mux", video: v2, audio: a3, container: containerOf(v2.mime) === "webm" ? "webm" : "mp4" };
+      }
+      let row = byItag(formatId);
+      if (!row && Number(hint.height) > 0) {
+        row = rows.filter((r5) => r5.url && !r5.is_audio && r5.height === Number(hint.height)).sort((x4, y3) => familyRank(y3) - familyRank(x4) || (y3.bitrate || 0) - (x4.bitrate || 0))[0];
+      }
+      return row ? { kind: "single", row } : null;
+    }
+    module2.exports = { containerOf, codecsOf, familyRank, buildMerged: buildMerged2, publicRow: publicRow2, kindOf, resolvePlan: resolvePlan2 };
+  }
+});
+
+// lib/ffmpeg.js
+var require_ffmpeg = __commonJS({
+  "lib/ffmpeg.js"(exports2, module2) {
+    var fs2 = require("node:fs");
+    var os2 = require("node:os");
+    var path2 = require("node:path");
+    var cached;
+    function executable(p2) {
+      try {
+        fs2.accessSync(p2, fs2.constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    function candidatePath() {
+      const fromEnv = (process.env.FFMPEG_PATH || "").trim();
+      if (fromEnv) return fromEnv;
+      try {
+        return require("ffmpeg-static") || null;
+      } catch {
+        return null;
+      }
+    }
+    function resolveFfmpeg2({ fresh = false } = {}) {
+      if (cached !== void 0 && !fresh) return cached;
+      let p2 = candidatePath();
+      if (!p2 || !fs2.existsSync(p2)) {
+        cached = null;
+        return cached;
+      }
+      if (!executable(p2)) {
+        try {
+          fs2.chmodSync(p2, 493);
+        } catch {
+        }
+      }
+      if (!executable(p2)) {
+        try {
+          const dest = path2.join(os2.tmpdir(), "toolz-ffmpeg");
+          if (!fs2.existsSync(dest)) fs2.copyFileSync(p2, dest);
+          fs2.chmodSync(dest, 493);
+          p2 = dest;
+        } catch {
+          cached = null;
+          return cached;
+        }
+      }
+      cached = executable(p2) ? p2 : null;
+      return cached;
+    }
+    function _resetFfmpeg() {
+      cached = void 0;
+    }
+    module2.exports = { resolveFfmpeg: resolveFfmpeg2, _resetFfmpeg };
+  }
+});
+
+// lib/stream.js
+var require_stream = __commonJS({
+  "lib/stream.js"(exports2, module2) {
+    var { once } = require("node:events");
+    var { spawn } = require("node:child_process");
+    var CHUNK = 10 * 1024 * 1024;
+    var UpstreamError2 = class extends Error {
+      constructor(status, message) {
+        super(message);
+        this.name = "UpstreamError";
+        this.status = status;
+      }
+    };
+    function parseRange(header, length) {
+      if (!header || !length) return null;
+      const m3 = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+      if (!m3 || m3[1] === "" && m3[2] === "") return null;
+      let start;
+      let end;
+      if (m3[1] === "") {
+        start = Math.max(0, length - Number(m3[2]));
+        end = length - 1;
+      } else {
+        start = Number(m3[1]);
+        end = m3[2] === "" ? length - 1 : Math.min(Number(m3[2]), length - 1);
+      }
+      if (start >= length || start > end) return "unsatisfiable";
+      return { start, end };
+    }
+    async function* chunkedBody(url, headers, { fetchFn, signal, start = 0, end = null, chunk = CHUNK, retries = 2 }) {
+      let pos = start;
+      let stalls = 0;
+      while (end === null || pos <= end) {
+        const reqStart = pos;
+        const to = end === null ? pos + chunk - 1 : Math.min(pos + chunk - 1, end);
+        let resp = null;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            resp = await fetchFn(url, { headers: { ...headers, range: `bytes=${reqStart}-${to}` }, signal });
+          } catch (e3) {
+            if (signal && signal.aborted) return;
+            if (attempt >= retries) throw new UpstreamError2(0, `network: ${String(e3 && e3.message || e3).slice(0, 120)}`);
+            continue;
+          }
+          if (resp.status === 206 || resp.status === 200) break;
+          if (resp.status === 416 && end === null) return;
+          try {
+            await resp.body?.cancel();
+          } catch {
+          }
+          if (resp.status >= 500 && attempt < retries) continue;
+          throw new UpstreamError2(resp.status, `upstream ${resp.status}`);
+        }
+        if (resp.status === 200 && reqStart > 0) {
+          try {
+            await resp.body?.cancel();
+          } catch {
+          }
+          throw new UpstreamError2(200, "upstream ignored Range");
+        }
+        let got = 0;
+        for await (const piece of resp.body) {
+          const buf = Buffer.from(piece);
+          got += buf.length;
+          yield buf;
+        }
+        pos += got;
+        if (resp.status === 200) return;
+        if (end === null && got < to - reqStart + 1) return;
+        if (got === 0 && ++stalls > retries) throw new UpstreamError2(0, "upstream returned an empty body");
+      }
+    }
+    async function writeAll(res, buf, signal) {
+      if (!res.write(buf)) await once(res, "drain", { signal });
+    }
+    async function pump(writable, gen) {
+      for await (const buf of gen) {
+        if (!writable.write(buf)) await once(writable, "drain");
+      }
+      writable.end();
+    }
+    function dispositionHeader(filename) {
+      const clean = String(filename || "video").replace(/[\r\n"\\]/g, " ").replace(/\s+/g, " ").trim() || "video";
+      const ascii = clean.replace(/[^\x20-\x7e]/g, "_");
+      return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(clean)}`;
+    }
+    var baseMime = (mime) => String(mime || "application/octet-stream").split(";")[0].trim();
+    var lengthOf = (row) => Number(row.content_length) > 0 ? Number(row.content_length) : null;
+    async function streamSingle({ req, res, row, headers, fetchFn, filename, signal }) {
+      const length = lengthOf(row);
+      const range = parseRange(req && req.headers && req.headers.range, length);
+      if (range === "unsatisfiable") {
+        res.statusCode = 416;
+        res.setHeader("content-range", `bytes */${length}`);
+        res.end();
+        return;
+      }
+      const start = range ? range.start : 0;
+      const end = range ? range.end : length ? length - 1 : null;
+      const it2 = chunkedBody(row.url, headers, { fetchFn, signal, start, end })[Symbol.asyncIterator]();
+      const first = await it2.next();
+      res.statusCode = range ? 206 : 200;
+      res.setHeader("content-type", baseMime(row.mime));
+      res.setHeader("content-disposition", dispositionHeader(filename));
+      res.setHeader("cache-control", "no-store");
+      res.setHeader("accept-ranges", length ? "bytes" : "none");
+      if (length) res.setHeader("content-length", String(end - start + 1));
+      if (range) res.setHeader("content-range", `bytes ${start}-${end}/${length}`);
+      if (first.done) {
+        res.end();
+        return;
+      }
+      await writeAll(res, first.value, signal);
+      for (let r5 = await it2.next(); !r5.done; r5 = await it2.next()) await writeAll(res, r5.value, signal);
+      res.end();
+    }
+    function muxArgs(container) {
+      const out = container === "webm" ? ["-f", "webm"] : ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"];
+      return [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        "pipe:3",
+        "-i",
+        "pipe:4",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c",
+        "copy",
+        ...out,
+        "pipe:1"
+      ];
+    }
+    async function streamMux({ res, plan, headers, fetchFn, filename, signal, ffmpegPath, spawnFn = spawn }) {
+      const ff = spawnFn(ffmpegPath, muxArgs(plan.container), { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"] });
+      let stderr = "";
+      ff.stderr.on("data", (d5) => {
+        if (stderr.length < 2e3) stderr += d5;
+      });
+      const exited = new Promise((resolve) => ff.once("close", (code3) => resolve(code3)));
+      const kill = () => {
+        try {
+          ff.kill("SIGKILL");
+        } catch {
+        }
+      };
+      if (signal) signal.addEventListener("abort", kill, { once: true });
+      let feedError = null;
+      const feed = (writable, row) => {
+        const length = lengthOf(row);
+        return pump(writable, chunkedBody(row.url, headers, { fetchFn, signal, end: length ? length - 1 : null })).catch((e3) => {
+          feedError = feedError || e3;
+          kill();
+        });
+      };
+      const feeds = [feed(ff.stdio[3], plan.video), feed(ff.stdio[4], plan.audio)];
+      const it2 = ff.stdout[Symbol.asyncIterator]();
+      const first = await it2.next();
+      if (first.done) {
+        kill();
+        await Promise.allSettled(feeds);
+        await exited;
+        if (feedError instanceof UpstreamError2) throw feedError;
+        throw new UpstreamError2(502, `mux produced no output: ${(stderr || feedError && feedError.message || "unknown").trim().slice(0, 160)}`);
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", plan.container === "webm" ? "video/webm" : "video/mp4");
+      res.setHeader("content-disposition", dispositionHeader(filename));
+      res.setHeader("cache-control", "no-store");
+      res.setHeader("accept-ranges", "none");
+      await writeAll(res, first.value, signal);
+      for (let r5 = await it2.next(); !r5.done; r5 = await it2.next()) await writeAll(res, r5.value, signal);
+      await Promise.allSettled(feeds);
+      const code2 = await exited;
+      if (feedError || code2 !== 0 && code2 !== null) {
+        res.destroy(new Error(`mux aborted: ${feedError && feedError.message || stderr.trim().slice(0, 120)}`));
+        return;
+      }
+      res.end();
+    }
+    async function streamPlan2({ req, res, plan, ua: ua2, filename, ffmpegPath, fetchFn, spawnFn }) {
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableFinished) ac.abort();
+      });
+      const headers = ua2 ? { "user-agent": ua2 } : {};
+      try {
+        if (plan.kind === "mux") {
+          await streamMux({ res, plan, headers, fetchFn, filename, signal: ac.signal, ffmpegPath, spawnFn });
+        } else {
+          await streamSingle({ req, res, row: plan.row, headers, fetchFn, filename, signal: ac.signal });
+        }
+      } catch (e3) {
+        if (ac.signal.aborted) return;
+        throw e3;
+      }
+    }
+    module2.exports = { streamPlan: streamPlan2, chunkedBody, parseRange, dispositionHeader, UpstreamError: UpstreamError2, CHUNK };
+  }
+});
+
 // node_modules/youtubei.js/dist/src/utils/Log.js
 var Log_exports = {};
 __export(Log_exports, {
@@ -102078,7 +102480,7 @@ var require_websocket = __commonJS({
     var { channels } = require_diagnostics();
     var kRef = Symbol.for("nodejs.ref");
     var kUnref = Symbol.for("nodejs.unref");
-    var ping;
+    var ping2;
     function getSocketAddress(socket) {
       if (typeof socket?.address === "function") {
         return socket.address();
@@ -102451,7 +102853,7 @@ var require_websocket = __commonJS({
         }
       }
       static {
-        ping = (ws, buffer) => {
+        ping2 = (ws, buffer) => {
           if (Buffer.isBuffer(buffer)) {
             if (buffer.length > 125) {
               throw new TypeError("A PING frame cannot have a body larger than 125 bytes.");
@@ -102548,7 +102950,7 @@ var require_websocket = __commonJS({
     };
     module2.exports = {
       WebSocket,
-      ping
+      ping: ping2
     };
   }
 });
@@ -103849,12 +104251,12 @@ ${captureLines}` : capture.stack;
     module2.exports.parseMIMEType = parseMIMEType;
     module2.exports.serializeAMimeType = serializeAMimeType;
     var { CloseEvent, ErrorEvent, MessageEvent } = require_events();
-    var { WebSocket, ping } = require_websocket();
+    var { WebSocket, ping: ping2 } = require_websocket();
     module2.exports.WebSocket = WebSocket;
     module2.exports.CloseEvent = CloseEvent;
     module2.exports.ErrorEvent = ErrorEvent;
     module2.exports.MessageEvent = MessageEvent;
-    module2.exports.ping = ping;
+    module2.exports.ping = ping2;
     module2.exports.WebSocketStream = require_websocketstream().WebSocketStream;
     module2.exports.WebSocketError = require_websocketerror().WebSocketError;
     module2.exports.request = makeDispatcher(api.request);
@@ -310891,14 +311293,28 @@ var require_minter = __commonJS({
 var _pathMod = require("node:path");
 var _fsMod = require("node:fs");
 var { installJsdomShim } = require_jsdom_shim();
+var { verifyTicket } = require_ticket();
+var { buildMerged, publicRow, resolvePlan } = require_formats();
+var { resolveFfmpeg } = require_ffmpeg();
+var { streamPlan, UpstreamError } = require_stream();
 var _origReadFileSync = _fsMod.readFileSync.bind(_fsMod);
 installJsdomShim({
   fsMod: _fsMod,
   readCss: () => _origReadFileSync(_pathMod.join(__dirname, "_vendor", "default-stylesheet.css"))
 });
-var CLIENTS_PLAIN = ["IOS", "ANDROID", "TV", "WEB_EMBEDDED"];
-var CLIENTS_TOKENED = ["MWEB", "WEB_EMBEDDED"];
+var CANDIDATES = [
+  { id: "ANDROID_VR", client: "ANDROID_VR", cookies: "never", player: false, token: null },
+  { id: "ANDROID_VR+cookies", client: "ANDROID_VR", cookies: "required", player: false, token: null },
+  { id: "TV", client: "TV", cookies: "optional", player: true, token: null },
+  { id: "WEB_EMBEDDED", client: "WEB_EMBEDDED", cookies: "optional", player: true, token: null },
+  { id: "MWEB+pot(video)", client: "MWEB", cookies: "optional", player: true, token: "video" },
+  { id: "MWEB+pot(visitor)", client: "MWEB", cookies: "optional", player: true, token: "visitor" }
+];
+var DEADLINE_MS = 38e3;
+var EXTRACTION_CACHE_MS = 12e4;
+var DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 var _Innertube = null;
+var _constants = null;
 var _loadPromise = null;
 async function loadInnertube() {
   if (_Innertube) return _Innertube;
@@ -310908,6 +311324,7 @@ async function loadInnertube() {
         const IT = m3.Innertube || m3.default && m3.default.Innertube || m3.default;
         if (typeof IT !== "function") throw new Error("youtubei.js did not export Innertube");
         _Innertube = IT;
+        _constants = m3.Constants || m3.default && m3.default.Constants || null;
         return IT;
       },
       (e3) => {
@@ -310965,11 +311382,14 @@ function bestThumb(thumbs) {
 function formatRow(f3) {
   if (!f3 || typeof f3.url !== "string" || !f3.url.startsWith("http")) return null;
   if (/\.m3u8($|\?)/.test(f3.url)) return null;
+  if (/[?&]sabr=1(&|$)/.test(f3.url)) return null;
+  if (f3.drm_families && f3.drm_families.length || f3.drm_track_type) return null;
   const mime = f3.mime_type || f3.mimeType || "";
   const isAudio = Boolean(!f3.has_video && f3.has_audio) || /^audio\//.test(mime);
   return {
     url: f3.url,
     itag: f3.itag ?? null,
+    format_id: f3.itag != null ? String(f3.itag) : null,
     mime,
     width: f3.width ?? null,
     height: f3.height ?? null,
@@ -310980,7 +311400,11 @@ function formatRow(f3) {
     is_audio: isAudio,
     // Progressive rows carry sound; adaptive video rows don't. The API and
     // UI use this to separate "with sound" from "video-only" honestly.
-    has_audio: isAudio ? false : f3.has_audio ?? null
+    has_audio: isAudio ? false : f3.has_audio ?? null,
+    // Multi-language videos expose dubbed/descriptive tracks next to the
+    // original; muxing must only ever pick the original, non-DRC track.
+    is_original: f3.is_original !== false && !f3.is_dubbed && !f3.is_auto_dubbed && !f3.is_descriptive && !f3.is_secondary,
+    is_drc: Boolean(f3.is_drc)
   };
 }
 function mapInfo(info2, videoId) {
@@ -311026,125 +311450,238 @@ function playabilityError(playability) {
   if (/private/.test(lower)) return { error: "private", detail: reason.slice(0, 160) };
   return { error: "unavailable", detail: reason.slice(0, 200) || `Playability: ${status || "unknown"}.` };
 }
-var sessionPromise = null;
+var sessions = /* @__PURE__ */ new Map();
+var extractionCache = /* @__PURE__ */ new Map();
 var _deps = {
   fetchFn: (...args) => fetch(...args),
   sessionFactory: null,
-  // (cookieHeader) => Promise<Innertube>
-  mintPoToken: (binding) => require_minter().mintPoToken(binding)
+  // (cookieHeader, { cookies, player }) => Promise<Innertube>
+  mintPoToken: (binding) => require_minter().mintPoToken(binding),
+  probe: (url, headers) => defaultProbe(url, headers),
+  now: () => Date.now()
 };
-async function fetchPoToken(binding) {
+async function defaultProbe(url, headers) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 8e3);
+  try {
+    const r5 = await _deps.fetchFn(url, { headers: { ...headers, range: "bytes=0-1" }, signal: ac.signal });
+    try {
+      await r5.body?.cancel();
+    } catch {
+    }
+    return r5.status;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchPoToken(binding, capMs = 2e4) {
   const attempt = _deps.mintPoToken(binding);
   attempt.catch(() => {
   });
+  let timer;
   try {
     return await Promise.race([
       attempt,
-      new Promise((_4, reject) => setTimeout(() => reject(new Error("mint timeout")), 3e4))
+      new Promise((_4, reject) => {
+        timer = setTimeout(() => reject(new Error("mint timeout")), capMs);
+      })
     ]);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
-async function getSession() {
-  if (!sessionPromise) {
-    sessionPromise = buildSession().catch((e3) => {
-      sessionPromise = null;
+function getSession(cookies, player) {
+  const key = `${cookies ? "c" : "a"}${player ? "p" : "n"}`;
+  if (!sessions.has(key)) {
+    sessions.set(key, buildSession(cookies, player).catch((e3) => {
+      sessions.delete(key);
       throw e3;
-    });
+    }));
   }
-  return sessionPromise;
+  return sessions.get(key);
 }
-async function buildSession() {
-  const cookieHeader = cookiesToHeader(process.env.YOUTUBE_COOKIES);
-  if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader);
+async function buildSession(cookies, player) {
+  const cookieHeader = cookies ? cookiesToHeader(process.env.YOUTUBE_COOKIES) : "";
+  if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader, { cookies, player });
   const Innertube2 = await loadInnertube();
   return Innertube2.create({
-    cookie: cookieHeader,
-    retrieve_player: true
+    ...cookieHeader ? { cookie: cookieHeader } : {},
+    retrieve_player: player
   });
 }
-async function decipherMissing(info2, session) {
-  const sd = info2.streaming_data || {};
-  const all = [...sd.formats || [], ...sd.adaptive_formats || sd.adaptiveFormats || []];
+function allFormats(info2) {
+  const sd = info2 && info2.streaming_data || {};
+  return [...sd.formats || [], ...sd.adaptive_formats || sd.adaptiveFormats || []];
+}
+async function decipherFormats(info2, session) {
   const player = session && session.player;
-  for (const f3 of all) {
-    if ((!f3.url || !f3.url.startsWith("http")) && typeof f3.decipher === "function" && player) {
+  for (const f3 of allFormats(info2)) {
+    const hasUrl = typeof f3.url === "string" && f3.url.startsWith("http");
+    const needs = !hasUrl || /[?&]n=/.test(f3.url) || Boolean(f3.signature_cipher || f3.cipher);
+    if (!needs) continue;
+    let solved = null;
+    if (player && typeof f3.decipher === "function") {
       try {
-        const url = await f3.decipher(player);
-        if (url && url.startsWith("http")) f3.url = url;
+        solved = await f3.decipher(player);
       } catch {
+        solved = null;
       }
     }
+    f3.url = solved && solved.startsWith("http") ? solved : void 0;
   }
   return info2;
 }
-async function extractVideo(videoId) {
-  const yt2 = await getSession();
-  const visitorData = yt2.session?.context?.client?.visitorData || null;
-  console.error(`[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}\u2026`);
-  const attempts = [];
-  const runPass = async (token, suffix, clients) => {
-    const withToken = token ? { po_token: token } : {};
-    for (const client of clients) {
-      const tag = `${client}${suffix}`;
-      let info2 = null;
-      try {
-        info2 = await yt2.getBasicInfo(videoId, { client, ...withToken });
-      } catch (e3) {
-        attempts.push(`${tag}: transport (${String(e3 && e3.message || e3).replace(/\s+/g, " ").trim().slice(0, 220)})`);
-        continue;
-      }
-      const ps = info2 && info2.playability_status;
-      const status = ps && ps.status;
-      const reason = String(ps && ps.reason || "").replace(/\s+/g, " ").trim().slice(0, 90);
-      if (status !== "OK") {
-        attempts.push(`${tag}: ${status || "no-status"}${reason ? ` (${reason})` : ""}`);
-        if (status === "LOGIN_REQUIRED" || status === "UNPLAYABLE" || !status) continue;
-        const mapped = playabilityError(info2.playability_status);
-        const err3 = new Error(mapped.detail);
-        err3.code = mapped.error;
-        throw err3;
-      }
-      await decipherMissing(info2, yt2.session || yt2);
-      const data = mapInfo(info2, videoId);
-      if (!data.formats.length) {
-        attempts.push(`${tag}: no direct URLs`);
-        continue;
-      }
-      return { data, client };
+function applyPot(info2, token) {
+  for (const f3 of allFormats(info2)) {
+    if (typeof f3.url !== "string" || !f3.url.startsWith("http")) continue;
+    try {
+      const u4 = new URL(f3.url);
+      u4.searchParams.set("pot", token);
+      f3.url = u4.toString();
+    } catch {
+      f3.url = void 0;
     }
-    return null;
-  };
-  const plain = await runPass(null, "", CLIENTS_PLAIN);
-  if (plain) return plain;
-  let poToken = null;
-  let mintErr = null;
-  try {
-    poToken = await fetchPoToken(visitorData || videoId);
-    if (!poToken) {
-      try {
-        mintErr = require_minter().lastMintError();
-      } catch {
-        mintErr = null;
-      }
-    }
-  } catch {
-    poToken = null;
   }
-  console.error(
-    `[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}\u2026` : "no"}` + (mintErr ? ` mintErr=${mintErr}` : "")
-  );
-  if (poToken) {
-    const tokened = await runPass(poToken, "(pot)", CLIENTS_TOKENED);
-    if (tokened) return tokened;
+}
+function clientUa(client) {
+  const c4 = _constants && _constants.CLIENTS && _constants.CLIENTS[client];
+  return c4 && c4.USER_AGENT || DEFAULT_UA;
+}
+function pickProbeRow(rows) {
+  const videos = rows.filter((r5) => !r5.is_audio);
+  const pool = videos.length ? videos : rows;
+  return [...pool].sort((a3, b3) => (Number(a3.content_length) || Infinity) - (Number(b3.content_length) || Infinity))[0];
+}
+var brief = (e3) => String(e3 && e3.message || e3).replace(/\s+/g, " ").trim().slice(0, 160);
+async function tryCandidate(c4, videoId, ctx) {
+  const tag = c4.id;
+  let yt2;
+  try {
+    yt2 = await getSession(c4.cookies !== "never" && ctx.hasCookies, c4.player !== false);
+  } catch (e3) {
+    ctx.attempts.push(`${tag}: session (${brief(e3)})`);
+    return null;
+  }
+  let playerToken = null;
+  let urlToken = null;
+  if (c4.token) {
+    const visitorData = yt2.session && yt2.session.context && yt2.session.context.client && yt2.session.context.client.visitorData || null;
+    playerToken = await ctx.mint(videoId);
+    urlToken = c4.token === "video" ? playerToken : visitorData ? await ctx.mint(visitorData) : null;
+    if (!playerToken || !urlToken) {
+      ctx.attempts.push(`${tag}: no pot (${ctx.mintErr || "mint failed"})`);
+      return null;
+    }
+  }
+  let info2;
+  try {
+    info2 = await yt2.getBasicInfo(videoId, { client: c4.client, ...playerToken ? { po_token: playerToken } : {} });
+  } catch (e3) {
+    ctx.attempts.push(`${tag}: transport (${brief(e3).slice(0, 140)})`);
+    return null;
+  }
+  const ps = info2 && info2.playability_status;
+  const status = ps && ps.status;
+  const reason = String(ps && ps.reason || "").replace(/\s+/g, " ").trim().slice(0, 90);
+  if (status !== "OK") {
+    ctx.attempts.push(`${tag}: ${status || "no-status"}${reason ? ` (${reason})` : ""}`);
+    ctx.statuses.push(status || "no-status");
+    if (status === "UNPLAYABLE") ctx.unplayable.push(playabilityError(ps));
+    if (status === "LOGIN_REQUIRED" || status === "UNPLAYABLE" || !status) return null;
+    const mapped = playabilityError(ps);
+    const err2 = new Error(mapped.detail);
+    err2.code = mapped.error;
+    throw err2;
+  }
+  ctx.statuses.push("OK");
+  await decipherFormats(info2, yt2.session || yt2);
+  if (urlToken) applyPot(info2, urlToken);
+  const data = mapInfo(info2, videoId);
+  if (!data.formats.length) {
+    ctx.attempts.push(`${tag}: no direct URLs`);
+    return null;
+  }
+  const ua2 = clientUa(c4.client);
+  let code2;
+  try {
+    code2 = await _deps.probe(pickProbeRow(data.formats).url, { "user-agent": ua2 });
+  } catch (e3) {
+    ctx.attempts.push(`${tag}: probe failed (${brief(e3).slice(0, 80)})`);
+    return null;
+  }
+  if (!(code2 >= 200 && code2 < 300)) {
+    ctx.attempts.push(`${tag}: googlevideo ${code2}`);
+    return null;
+  }
+  return { data, client: tag, ua: ua2 };
+}
+async function extractVideo(videoId) {
+  const hasCookies = Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES));
+  const deadline = _deps.now() + DEADLINE_MS;
+  const tokens = /* @__PURE__ */ new Map();
+  const ctx = {
+    hasCookies,
+    attempts: [],
+    statuses: [],
+    unplayable: [],
+    mintErr: null,
+    // Minted lazily (only token candidates reach this) and memoized per extraction.
+    async mint(binding) {
+      if (tokens.has(binding)) return tokens.get(binding);
+      const remaining = deadline - _deps.now();
+      const token = remaining > 3e3 ? await fetchPoToken(binding, Math.min(2e4, remaining - 1e3)) : null;
+      tokens.set(binding, token);
+      if (!token) {
+        try {
+          ctx.mintErr = require_minter().lastMintError() || "mint timeout";
+        } catch {
+          ctx.mintErr = "minter unavailable";
+        }
+      }
+      return token;
+    }
+  };
+  console.error(`[ytapi] extract ${videoId} cookies=${hasCookies ? "yes" : "no"}`);
+  for (const c4 of CANDIDATES) {
+    if (c4.cookies === "required" && !hasCookies) continue;
+    if (_deps.now() > deadline) {
+      ctx.attempts.push("deadline reached");
+      break;
+    }
+    const hit = await tryCandidate(c4, videoId, ctx);
+    if (hit) {
+      console.error(`[ytapi] ${videoId} ok via ${hit.client} (${hit.data.formats.length} rows)`);
+      return hit;
+    }
+  }
+  if (ctx.statuses.length && ctx.statuses.every((s4) => s4 === "UNPLAYABLE") && ctx.unplayable.length) {
+    const mapped = ctx.unplayable[0];
+    const err3 = new Error(mapped.detail);
+    err3.code = mapped.error;
+    throw err3;
   }
   const err2 = new Error(
-    `No client returned direct streams [pot=${poToken ? "yes" : "no"}${mintErr ? ` mint:${mintErr}` : ""}] [${attempts.join("; ") || "unknown"}]`
+    `No client returned playable streams [${ctx.attempts.join("; ") || "unknown"}]${ctx.mintErr ? ` [mint: ${ctx.mintErr}]` : ""}`
   );
   err2.code = "failed";
   console.error(`[ytapi] ${videoId} failed:`, err2.message);
   throw err2;
+}
+async function getExtraction(videoId, { fresh = false } = {}) {
+  const hit = extractionCache.get(videoId);
+  if (!fresh && hit && _deps.now() - hit.at < EXTRACTION_CACHE_MS) return hit.result;
+  const result = await extractVideo(videoId);
+  if (extractionCache.size >= 20) extractionCache.delete(extractionCache.keys().next().value);
+  extractionCache.set(videoId, { at: _deps.now(), result });
+  return result;
+}
+var maxMuxBytes = () => (Number(process.env.YT_MUX_MAX_MB) > 0 ? Number(process.env.YT_MUX_MAX_MB) : 250) * 1024 * 1024;
+function toResponseData(data, { v2, ffmpegOk }) {
+  if (!v2) return data;
+  const merged = ffmpegOk ? buildMerged(data.formats, { maxBytes: maxMuxBytes() }) : [];
+  return { ...data, formats: [...data.formats, ...merged].map(publicRow), mux: ffmpegOk };
 }
 function checkAuth(req) {
   const secret = (process.env.YTAPI_SECRET || "").trim();
@@ -311170,46 +311707,108 @@ function send(res, status, obj) {
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify(obj));
 }
+function failureStatus(e3) {
+  return !e3.code || e3.code === "failed" ? 502 : 422;
+}
+async function handleDownload(req, res, ticketStr) {
+  const ticket = verifyTicket((process.env.YTAPI_SECRET || "").trim(), ticketStr);
+  if (!ticket) {
+    send(res, 401, { ok: false, error: "ticket", detail: "Invalid or expired download ticket." });
+    return;
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    let result;
+    try {
+      result = await getExtraction(ticket.v, { fresh: pass === 1 });
+    } catch (e3) {
+      send(res, failureStatus(e3), { ok: false, error: e3.code || "failed", detail: String(e3 && e3.message || e3).slice(0, 300) });
+      return;
+    }
+    const plan = resolvePlan(result.data.formats, ticket.f, { height: ticket.h });
+    if (!plan) {
+      send(res, 404, { ok: false, error: "format", detail: "That quality is no longer available. Extract the link again." });
+      return;
+    }
+    let ffmpegPath = null;
+    if (plan.kind === "mux") {
+      ffmpegPath = resolveFfmpeg();
+      if (!ffmpegPath) {
+        send(res, 501, { ok: false, error: "mux", detail: "This deployment has no ffmpeg; pick a single-stream quality." });
+        return;
+      }
+    }
+    try {
+      await streamPlan({
+        req,
+        res,
+        plan,
+        ua: result.ua,
+        filename: ticket.n,
+        ffmpegPath,
+        fetchFn: (...args) => _deps.fetchFn(...args)
+      });
+      return;
+    } catch (e3) {
+      if (res.headersSent) {
+        res.destroy(e3);
+        return;
+      }
+      const refused = e3 instanceof UpstreamError && (e3.status === 403 || e3.status === 410);
+      if (refused && pass === 0) continue;
+      console.error("[ytapi] download failed:", e3 && e3.message || e3);
+      send(res, 502, { ok: false, error: "upstream", detail: String(e3 && e3.message || e3).slice(0, 300) });
+      return;
+    }
+  }
+}
+async function ping(res) {
+  let youtubei = "ok";
+  try {
+    await loadInnertube();
+  } catch (e3) {
+    youtubei = `fail: ${String(e3 && e3.message || e3).slice(0, 160)}`;
+  }
+  let minter = "cold";
+  const dom = { jsdom: false, canvas: false, jsdomError: null, canvasError: null };
+  try {
+    const lib = require_minter();
+    minter = lib.minterStatus();
+    try {
+      require_api2();
+      dom.jsdom = true;
+    } catch (e3) {
+      dom.jsdomError = String(e3 && e3.message || e3).slice(0, 160);
+    }
+    try {
+      const { createCanvas } = require("canvas");
+      createCanvas(2, 2).getContext("2d");
+      dom.canvas = true;
+    } catch (e3) {
+      dom.canvasError = String(e3 && e3.message || e3).slice(0, 160);
+    }
+  } catch {
+    minter = "unavailable";
+  }
+  send(res, 200, {
+    ok: true,
+    service: "toolz-ytapi",
+    node: process.version,
+    youtubei,
+    cookies: Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES)),
+    auth: Boolean((process.env.YTAPI_SECRET || "").trim()),
+    minter,
+    dom,
+    ffmpeg: Boolean(resolveFfmpeg()),
+    mux_max_mb: Math.round(maxMuxBytes() / 1048576),
+    candidates: CANDIDATES.map((c4) => c4.id)
+  });
+}
 async function handler(req, res) {
   try {
     if (req.method === "GET") {
-      let youtubei = "ok";
-      try {
-        await loadInnertube();
-      } catch (e3) {
-        youtubei = `fail: ${String(e3 && e3.message || e3).slice(0, 160)}`;
-      }
-      let minter = "cold";
-      let dom = { jsdom: false, canvas: false, jsdomError: null, canvasError: null };
-      try {
-        const lib = require_minter();
-        minter = lib.minterStatus();
-        try {
-          require_api2();
-          dom.jsdom = true;
-        } catch (e3) {
-          dom.jsdomError = String(e3 && e3.message || e3).slice(0, 160);
-        }
-        try {
-          const { createCanvas } = require("canvas");
-          createCanvas(2, 2).getContext("2d");
-          dom.canvas = true;
-        } catch (e3) {
-          dom.canvasError = String(e3 && e3.message || e3).slice(0, 160);
-        }
-      } catch {
-        minter = "unavailable";
-      }
-      send(res, 200, {
-        ok: true,
-        service: "toolz-ytapi",
-        node: process.version,
-        youtubei,
-        cookies: Boolean((process.env.YOUTUBE_COOKIES || "").trim()),
-        auth: Boolean((process.env.YTAPI_SECRET || "").trim()),
-        minter,
-        dom
-      });
+      const ticket = new URL(req.url || "/", "http://local").searchParams.get("t");
+      if (ticket) await handleDownload(req, res, ticket);
+      else await ping(res);
       return;
     }
     if (req.method !== "POST") {
@@ -311227,12 +311826,15 @@ async function handler(req, res) {
       return;
     }
     try {
-      const { data, client } = await extractVideo(id);
-      send(res, 200, { ok: true, data, client });
+      const { data, client } = await getExtraction(id);
+      send(res, 200, {
+        ok: true,
+        data: toResponseData(data, { v2: body.v === 2, ffmpegOk: Boolean(resolveFfmpeg()) }),
+        client
+      });
     } catch (e3) {
       console.error("[ytapi] extract failed:", e3 && e3.message || e3);
-      const transient = !e3.code || e3.code === "failed";
-      send(res, transient ? 502 : 422, {
+      send(res, failureStatus(e3), {
         ok: false,
         error: e3.code || "failed",
         detail: String(e3 && e3.message || e3).slice(0, 300)
@@ -311241,11 +311843,14 @@ async function handler(req, res) {
   } catch (e3) {
     console.error("[ytapi] handler crash:", e3 && e3.stack || e3);
     try {
-      send(res, 500, {
-        ok: false,
-        error: "crash",
-        detail: String(e3 && e3.message || e3).slice(0, 300)
-      });
+      if (res.headersSent) res.destroy(e3);
+      else {
+        send(res, 500, {
+          ok: false,
+          error: "crash",
+          detail: String(e3 && e3.message || e3).slice(0, 300)
+        });
+      }
     } catch {
       res.statusCode = 500;
       res.end('{"ok":false,"error":"crash"}');
@@ -311254,8 +311859,7 @@ async function handler(req, res) {
 }
 module.exports = handler;
 module.exports._internals = {
-  CLIENTS_PLAIN,
-  CLIENTS_TOKENED,
+  CANDIDATES,
   videoIdOf,
   cookiesToHeader,
   formatRow,
@@ -311263,13 +311867,20 @@ module.exports._internals = {
   playabilityError,
   checkAuth,
   fetchPoToken,
+  decipherFormats,
+  applyPot,
   extractVideo,
+  getExtraction,
+  toResponseData,
   _deps,
   _resetState: () => {
-    sessionPromise = null;
+    sessions.clear();
+    extractionCache.clear();
     _deps.fetchFn = (...args) => fetch(...args);
     _deps.sessionFactory = null;
     _deps.mintPoToken = (binding) => require_minter().mintPoToken(binding);
+    _deps.probe = (url, headers) => defaultProbe(url, headers);
+    _deps.now = () => Date.now();
     try {
       require_minter()._resetMinter();
     } catch {

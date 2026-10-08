@@ -1,0 +1,22 @@
+[Unit]
+Description=toolz-ytapi YouTube extraction microservice
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ytapi
+Group=ytapi
+WorkingDirectory=/opt/toolz-ytapi
+EnvironmentFile=/etc/toolz-ytapi.env
+ExecStart=/usr/bin/node scripts/dev-server.js
+Restart=always
+RestartSec=5
+# BotGuard minting bursts CPU; keep the service alive, not the machine busy.
+CPUQuota=200%
+MemoryMax=2G
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -4,7 +4,7 @@ import handler from '../api/extract.js';
 import minterPkg from '../lib/minter.js';
 
 const {
-  CLIENTS_PLAIN, CLIENTS_TOKENED, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
+  CANDIDATES, decipherFormats, videoIdOf, cookiesToHeader, formatRow, mapInfo, playabilityError, checkAuth,
   fetchPoToken, extractVideo, _deps, _resetState,
 } = handler._internals;
 
@@ -61,6 +61,13 @@ describe('formatRow', () => {
       width: 1280, height: 720, has_video: true, has_audio: true,
     });
     assert.equal(muxed.has_audio, true);
+  });
+  it('drops SABR, DRM and url-less rows; flags dubbed audio as non-original', () => {
+    assert.equal(formatRow({ url: 'https://r1/v?sabr=1&x=1', mime_type: 'video/mp4' }), null);
+    assert.equal(formatRow({ url: 'https://r1/v', mime_type: 'video/mp4', drm_families: ['WIDEVINE'] }), null);
+    const dub = formatRow({ url: 'https://r1/a', itag: 251, mime_type: 'audio/webm', has_audio: true, has_video: false, is_dubbed: true });
+    assert.equal(dub.is_original, false);
+    assert.equal(formatRow({ url: 'https://r1/a', itag: 140, mime_type: 'audio/mp4', has_audio: true, has_video: false }).is_original, true);
   });
   it('drops playlists and url-less rows', () => {
     assert.equal(formatRow({ url: 'https://r1/x.m3u8', mime_type: 'video/mp4' }), null);
@@ -213,190 +220,206 @@ describe('fetchPoToken', () => {
   });
 });
 
-describe('CLIENTS', () => {
-  it('pins docs-ordered rotations; tokens only on Web-family clients', () => {
-    assert.deepEqual(CLIENTS_PLAIN, ['IOS', 'ANDROID', 'TV', 'WEB_EMBEDDED']);
-    assert.deepEqual(CLIENTS_TOKENED, ['MWEB', 'WEB_EMBEDDED']);
-    for (const c of CLIENTS_TOKENED) assert.ok(['MWEB', 'WEB', 'WEB_EMBEDDED'].includes(c));
-    for (const c of CLIENTS_PLAIN) assert.ok(!['MWEB'].includes(c));
+describe('CANDIDATES', () => {
+  it('orders token-free clients first; iOS/Android are absent (platform tokens, no cookies)', () => {
+    assert.deepEqual(CANDIDATES.map((c) => c.id), [
+      'ANDROID_VR', 'ANDROID_VR+cookies', 'TV', 'WEB_EMBEDDED', 'MWEB+pot(video)', 'MWEB+pot(visitor)',
+    ]);
+    for (const c of CANDIDATES) assert.ok(!['IOS', 'ANDROID'].includes(c.client));
+  });
+  it('only Web-family clients ever carry a PO token', () => {
+    for (const c of CANDIDATES.filter((x) => x.token)) assert.ok(['MWEB', 'WEB', 'WEB_EMBEDDED'].includes(c.client));
+    assert.ok(CANDIDATES.filter((x) => !x.token).length >= 4);
+  });
+  it('ANDROID_VR never receives cookies in its anonymous run and skips the player download', () => {
+    const vr = CANDIDATES[0];
+    assert.equal(vr.cookies, 'never');
+    assert.equal(vr.player, false);
   });
 });
 
 describe('extractVideo', () => {
-  const emptyInfo = (status) => ({
-    playability_status: { status, reason: status === 'OK' ? '' : 'denied' },
+  const okInfo = (rows = [{ url: 'https://r1/x', itag: 18, mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true, content_length: 10 }]) => ({
+    playability_status: { status: 'OK', reason: '' },
+    streaming_data: { formats: rows, adaptive_formats: [] },
+    basic_info: { title: 'T' },
+  });
+  const status = (s, reason = 'denied') => ({
+    playability_status: { status: s, reason },
     streaming_data: { formats: [], adaptive_formats: [] },
     basic_info: {},
   });
-  function stubSession(perClient) {
-    _deps.sessionFactory = async () => ({
-      session: {},
-      getBasicInfo: async (id, { client }) => {
-        const r = perClient(client);
-        if (r instanceof Error) throw r;
-        return r;
-      },
-    });
+  /** perClient(client, opts, sessionFlavor) -> info | Error */
+  function stubSession(perClient, { visitorData = 'VISITOR123', flavors = [] } = {}) {
+    _deps.sessionFactory = async (cookieHeader, flavor) => {
+      flavors.push({ ...flavor, hasCookieHeader: Boolean(cookieHeader) });
+      return {
+        session: { context: { client: { visitorData } } },
+        getBasicInfo: async (id, opts) => {
+          const r = perClient(opts.client, opts, flavor);
+          if (r instanceof Error) throw r;
+          return r;
+        },
+      };
+    };
   }
-  it('aggregates per-client outcomes instead of masking them', async () => {
-    const prev = process.env.POT_SERVER;
-    delete process.env.POT_SERVER;
-    _deps.mintPoToken = async () => null; // tokenless-only scenario
+  function reset() {
+    _resetState();
+    delete process.env.YOUTUBE_COOKIES;
+    _deps.probe = async () => 206;
+  }
+  const COOKIES = '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc';
+
+  it('returns the first verified client and never mints when a token-free client works', async () => {
+    reset();
+    let minted = 0;
+    _deps.mintPoToken = async () => { minted++; return 'T'; };
+    stubSession(() => okInfo());
+    try {
+      const { data, client } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(client, 'ANDROID_VR');
+      assert.equal(data.formats.length, 1);
+      assert.equal(minted, 0);
+    } finally { reset(); }
+  });
+
+  it('anonymous ANDROID_VR uses a cookie-less, player-less session even when cookies are configured', async () => {
+    reset();
+    process.env.YOUTUBE_COOKIES = COOKIES;
+    const flavors = [];
+    stubSession((client) => (client === 'ANDROID_VR' ? okInfo() : status('LOGIN_REQUIRED')), { flavors });
+    try {
+      await extractVideo('dQw4w9WgXcQ');
+      assert.deepEqual(flavors[0], { cookies: false, player: false, hasCookieHeader: false });
+    } finally { reset(); }
+  });
+
+  it('a candidate whose URLs googlevideo refuses is rejected, not returned', async () => {
+    reset();
+    stubSession((client) => okInfo([{ url: `https://r1/${client}`, itag: 18, mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true, content_length: 5 }]));
+    _deps.probe = async (url) => (url.endsWith('ANDROID_VR') ? 403 : 206);
+    try {
+      const { client } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(client, 'TV');
+    } finally { reset(); }
+  });
+
+  it('aggregates every candidate outcome into one decisive error', async () => {
+    reset();
+    _deps.mintPoToken = async () => null;
     stubSession((client) => {
-      if (client === 'IOS') return emptyInfo('LOGIN_REQUIRED');
-      if (client === 'ANDROID') return emptyInfo('OK'); // OK but cipher-only
-      if (client === 'TV') return emptyInfo('OK'); // OK but cipher-only
-      return new Error('Invalid client: WEB_EMBEDDED');
+      if (client === 'ANDROID_VR') return status('LOGIN_REQUIRED');
+      if (client === 'TV') return okInfo([]); // OK but nothing usable
+      if (client === 'WEB_EMBEDDED') return new Error('Invalid client');
+      return okInfo();
     });
     try {
       await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => {
-        assert.match(e.message, /\[pot=no\]/);
-        assert.match(e.message, /IOS: LOGIN_REQUIRED \(denied\)/);
-        assert.match(e.message, /ANDROID: no direct URLs/);
+        assert.equal(e.code, 'failed');
+        assert.match(e.message, /ANDROID_VR: LOGIN_REQUIRED \(denied\)/);
         assert.match(e.message, /TV: no direct URLs/);
         assert.match(e.message, /WEB_EMBEDDED: transport/);
+        assert.match(e.message, /MWEB\+pot\(video\): no pot/);
         return true;
       });
-    } finally {
-      _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev;
-    }
+    } finally { reset(); }
   });
-  it('returns the first client with direct URLs', async () => {
-    const prev = process.env.POT_SERVER;
-    delete process.env.POT_SERVER;
-    stubSession(() => ({
-      playability_status: { status: 'OK', reason: '' },
-      streaming_data: {
-        formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
-        adaptive_formats: [],
-      },
-      basic_info: { title: 'T' },
-    }));
+
+  it('every client UNPLAYABLE is a verdict (private/removed), not a transient failure', async () => {
+    reset();
+    stubSession(() => status('UNPLAYABLE', 'This video is private'));
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => e.code === 'private');
+    } finally { reset(); }
+  });
+
+  it('mixed LOGIN_REQUIRED + UNPLAYABLE stays a transient failure', async () => {
+    reset();
+    _deps.mintPoToken = async () => null;
+    stubSession((client) => (client === 'ANDROID_VR' ? status('UNPLAYABLE', 'Video unavailable') : status('LOGIN_REQUIRED')));
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => e.code === 'failed');
+    } finally { reset(); }
+  });
+
+  it('tokened pass: player token is video-bound, URL pot is applied to every row, probe confirms', async () => {
+    reset();
+    const seen = [];
+    _deps.mintPoToken = async (binding) => `TOK[${binding}]`;
+    stubSession((client, opts) => {
+      if (client !== 'MWEB') return status('LOGIN_REQUIRED');
+      seen.push(opts.po_token);
+      return okInfo([
+        { url: 'https://r1/v?x=1', itag: 137, mime_type: 'video/mp4', height: 1080, has_video: true, has_audio: false, content_length: 9 },
+        { url: 'https://r1/a?x=1', itag: 140, mime_type: 'audio/mp4', has_video: false, has_audio: true, content_length: 3 },
+      ]);
+    });
+    _deps.probe = async (url) => (url.includes('pot=TOK%5BdQw4w9WgXcQ%5D') ? 206 : 403);
     try {
       const { data, client } = await extractVideo('dQw4w9WgXcQ');
-      assert.equal(client, 'IOS');
-      assert.equal(data.formats.length, 1);
-    } finally {
-      _resetState();
-      if (prev !== undefined) process.env.POT_SERVER = prev;
-    }
+      assert.equal(client, 'MWEB+pot(video)');
+      assert.deepEqual(seen, ['TOK[dQw4w9WgXcQ]']);
+      assert.ok(data.formats.every((f) => new URL(f.url).searchParams.get('pot') === 'TOK[dQw4w9WgXcQ]'));
+    } finally { reset(); }
   });
-  function goodSession(capture) {
-    return {
-      session: { context: { client: { visitorData: 'VISITOR123' } } },
-      getBasicInfo: async (id, opts) => {
-        capture(opts);
-        return {
-          playability_status: { status: 'OK', reason: '' },
-          streaming_data: {
-            formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
-            adaptive_formats: [],
-          },
-          basic_info: {},
-        };
-      },
-    };
-  }
-  it('tries tokenless first, then tokened: tokened wins', async () => {
-    let seenBinding = null;
-    const seenOpts = [];
-    let calls = 0;
-    _deps.mintPoToken = async (binding) => {
-      seenBinding = binding;
-      return 'VIDTOKEN';
-    };
-    _deps.sessionFactory = async () => ({
-      session: { context: { client: { visitorData: 'VISITOR123' } } },
-      getBasicInfo: async (id, opts) => {
-        calls += 1;
-        seenOpts.push({ ...opts });
-        if (calls <= 4) {
-          return {
-            playability_status: { status: 'OK', reason: '' },
-            streaming_data: { formats: [], adaptive_formats: [] },
-            basic_info: {},
-          };
-        }
-        return {
-          playability_status: { status: 'OK', reason: '' },
-          streaming_data: {
-            formats: [{ url: 'https://r1/x', mime_type: 'video/mp4', height: 360, has_video: true, has_audio: true }],
-            adaptive_formats: [],
-          },
-          basic_info: {},
-        };
-      },
-    });
+
+  it('falls through to the visitor-bound token when the video-bound one is refused', async () => {
+    reset();
+    _deps.mintPoToken = async (binding) => `TOK[${binding}]`;
+    stubSession((client) => (client === 'MWEB' ? okInfo() : status('LOGIN_REQUIRED')), { visitorData: 'VIS99' });
+    _deps.probe = async (url) => (url.includes('pot=TOK%5BVIS99%5D') ? 206 : 403);
     try {
-      const { data, client } = await extractVideo('WKfZZvSVAjs');
-      assert.equal(data.formats.length, 1);
-      assert.equal(client, 'MWEB');
-      assert.equal(seenBinding, 'VISITOR123'); // minted against the requesting visitor
-      assert.ok(!('po_token' in seenOpts[0])); // tokenless pass first
-      assert.equal(seenOpts[4].po_token, 'VIDTOKEN'); // token attached per-request, web-family only
-      assert.equal(seenOpts[4].client, 'MWEB');
-    } finally {
-      _resetState();
-    }
+      const { client } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(client, 'MWEB+pot(visitor)');
+    } finally { reset(); }
   });
-  it('skips minting entirely when tokenless succeeds', async () => {
-    let minted = false;
-    _deps.mintPoToken = async () => { minted = true; return 'X'; };
-    _deps.sessionFactory = async () => goodSession(() => {});
-    try {
-      const { data } = await extractVideo('dQw4w9WgXcQ');
-      assert.equal(data.formats.length, 1);
-      assert.equal(minted, false);
-    } finally {
-      _resetState();
-    }
-  });
-  it('falls back to videoId binding when the session has no visitor', async () => {
-    let seenBinding = null;
-    _deps.mintPoToken = async (binding) => {
-      seenBinding = binding;
-      return 'VIDTOKEN';
-    };
-    _deps.sessionFactory = async () => ({
-      session: {},
-      getBasicInfo: async () => ({
-        playability_status: { status: 'OK', reason: '' },
-        streaming_data: { formats: [], adaptive_formats: [] },
-        basic_info: {},
-      }),
-    });
-    try {
-      await assert.rejects(extractVideo('WKfZZvSVAjs'), /\[pot=yes\]/);
-      assert.equal(seenBinding, 'WKfZZvSVAjs');
-    } finally {
-      _resetState();
-    }
-  });
+
   it('surfaces the mint failure stage in the final error', async () => {
-    // Seed lib state with a real (mocked-transport) mint failure.
-    await assert.rejects(
-      minterPkg.mintPoToken('x', {
-        fetchFn: async () => { throw new Error('net down'); },
-        impl: {
-          BotGuardClient: { create: async () => ({}) },
-          WebPoMinter: { create: async () => ({}) },
-        },
-      }),
-    );
-    _deps.mintPoToken = async () => { throw new Error('minter broken'); };
-    _deps.sessionFactory = async () => ({
-      session: {},
-      getBasicInfo: async () => { throw new Error('403 wall'); },
-    });
+    reset();
+    _deps.mintPoToken = async () => { throw new Error('BG client failed: boom'); };
+    stubSession(() => status('LOGIN_REQUIRED'));
     try {
-      await assert.rejects(extractVideo('WKfZZvSVAjs'), (e) => {
-        assert.match(e.message, /\[pot=no mint:/);
-        return true;
-      });
-    } finally {
-      _resetState();
-    }
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => /no pot/.test(e.message) && e.code === 'failed');
+    } finally { reset(); }
+  });
+
+  it('stops trying candidates once the deadline passes', async () => {
+    reset();
+    let t = 0;
+    _deps.now = () => (t += 20000);
+    stubSession(() => status('LOGIN_REQUIRED'));
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => /deadline reached/.test(e.message));
+    } finally { reset(); }
+  });
+});
+
+describe('decipherFormats', () => {
+  const player = {};
+  it('solves n on rows that already have a direct url (the old code skipped these)', async () => {
+    const f = { url: 'https://r1/v?n=abc&x=1', decipher: async () => 'https://r1/v?n=SOLVED&x=1' };
+    await decipherFormats({ streaming_data: { formats: [f] } }, { player });
+    assert.equal(f.url, 'https://r1/v?n=SOLVED&x=1');
+  });
+  it('deciphers cipher-only rows', async () => {
+    const f = { url: undefined, signature_cipher: 's=1', decipher: async () => 'https://r1/ok' };
+    await decipherFormats({ streaming_data: { adaptive_formats: [f] } }, { player });
+    assert.equal(f.url, 'https://r1/ok');
+  });
+  it('drops a row that needs solving but cannot be solved (throttled URL is worse than none)', async () => {
+    const bad = { url: 'https://r1/v?n=abc', decipher: async () => { throw new Error('nsig'); } };
+    const noPlayer = { url: 'https://r1/w?n=abc', decipher: async () => 'x' };
+    await decipherFormats({ streaming_data: { formats: [bad] } }, { player });
+    assert.equal(bad.url, undefined);
+    await decipherFormats({ streaming_data: { formats: [noPlayer] } }, {});
+    assert.equal(noPlayer.url, undefined);
+  });
+  it('leaves plain direct URLs (no n, no cipher) untouched and never calls decipher', async () => {
+    let called = false;
+    const f = { url: 'https://r1/v?x=1', decipher: async () => { called = true; return 'y'; } };
+    await decipherFormats({ streaming_data: { formats: [f] } }, { player });
+    assert.equal(f.url, 'https://r1/v?x=1');
+    assert.equal(called, false);
   });
 });
 

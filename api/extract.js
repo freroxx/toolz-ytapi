@@ -1,24 +1,31 @@
 /**
- * toolz-ytapi — YouTube extraction microservice (Node + youtubei.js).
- *
- * Why this exists alongside yt-dlp: Python yt-dlp on serverless cannot
- * decipher ciphered streams (no JS runtime) and increasingly needs PO
- * tokens. youtubei.js deciphers signatures natively in JS and, combined
- * with operator cookies (logged-in session trust), returns direct
- * googlevideo URLs — the same recipe cobalt's reference backend uses
- * ( Innertube + retrieve_player + cookie, IOS-first clients ).
+ * toolz-ytapi — YouTube extraction + download microservice (Node + youtubei.js).
  *
  * Contract (called server-to-server by toolz-downloadz-api):
- *   POST /api/extract  { "url": "https://www.youtube.com/watch?v=..." }
- *   -> 200 { ok:true, data: { meta..., formats: [FormatRow] } }
- *   -> 422 { ok:false, error: unavailable|private|age|region|login|failed,
- *            detail: "..." }
- * Auth: Authorization: Bearer <YTAPI_SECRET>.
+ *   POST /api/extract  { url, v?: 2 }
+ *     v2 -> 200 { ok:true, data:{ meta, formats:[PublicRow], mux:boolean } }
+ *           Rows carry NO url: googlevideo URLs are bound to this lambda's
+ *           egress IP, so nobody else could use them anyway.
+ *     v1 (legacy, no `v`) -> same shape with url-bearing raw rows.
+ *     -> 422 { ok:false, error: unavailable|private|age|region|login|failed }
+ *   GET /api/extract?t=<ticket>   (signed by the API with YTAPI_SECRET)
+ *     -> re-extracts inside THIS invocation (same IP) and streams the file,
+ *        muxing video-only + audio-only through ffmpeg when asked for "V+A".
+ *   GET /api/extract              -> liveness / diagnostics ping.
+ * Auth: POST uses Authorization: Bearer <YTAPI_SECRET>; downloads use the ticket.
  *
- * FormatRow: { url, itag, mime, width, height, bitrate, content_length,
- *              quality_label, fps, is_audio }
- * Only rows WITH direct URLs are returned (honesty rule shared with the API:
- * no m3u8 playlists, no cipher-only entries).
+ * Why the client list looks the way it does (yt-dlp PO Token Guide, Jul 2026):
+ *   android_vr   no PO token needed, no cookies needed        -> tried first
+ *   tv           no token; needs cookies (else DRM)           -> signature+n solved here
+ *   web_embedded no token; embeddable videos only
+ *   mweb         needs a GVS PO token                         -> tried last, with tokens
+ *   ios/android  need a platform (iOSGuard/DroidGuard) token AND reject account
+ *                cookies; a BotGuard token can never satisfy them -> not used.
+ * Every candidate is VERIFIED with a 2-byte ranged probe against googlevideo
+ * from this same process before it is accepted, so "found formats" can never
+ * again mean "formats that 403".
+ *
+ * Only rows WITH direct URLs are kept (no m3u8, no SABR, no DRM, no cipher-only).
  */
 
 // --- jsdom asset shim (mirrors toolz-pot; must run before jsdom loads) ---
@@ -27,6 +34,10 @@
 const _pathMod = require('node:path');
 const _fsMod = require('node:fs');
 const { installJsdomShim } = require('../lib/jsdom-shim');
+const { verifyTicket } = require('../lib/ticket');
+const { buildMerged, publicRow, resolvePlan } = require('../lib/formats');
+const { resolveFfmpeg } = require('../lib/ffmpeg');
+const { streamPlan, UpstreamError } = require('../lib/stream');
 // Capture the original BEFORE patching: the vendor read must not route
 // back through the intercept (infinite recursion if the file is missing).
 const _origReadFileSync = _fsMod.readFileSync.bind(_fsMod);
@@ -35,17 +46,36 @@ installJsdomShim({
   readCss: () => _origReadFileSync(_pathMod.join(__dirname, '_vendor', 'default-stylesheet.css')),
 });
 
-const CLIENTS_PLAIN = ['IOS', 'ANDROID', 'TV', 'WEB_EMBEDDED'];
-// PO tokens from BotGuard are Web-platform: per the yt-dlp PO Token Guide
-// they cannot be honored on Android/iOS requests. Tokened attempts run ONLY
-// on Web-family clients (wiki TL;DR: mweb client + PO token).
-const CLIENTS_TOKENED = ['MWEB', 'WEB_EMBEDDED'];
+/**
+ * Ordered extraction candidates.
+ *   cookies — 'never' (client rejects/doesn't need them), 'optional' (use the
+ *             cookie session when YOUTUBE_COOKIES is set) or 'required'
+ *             (skipped when none — it would duplicate the anonymous run).
+ *   player  — needs the player script (signature / `n` solving). ANDROID_VR
+ *             serves plain URLs, so it skips that download entirely.
+ *   token   — null | 'video' | 'visitor': which identity the GVS `pot` URL
+ *             token is minted against (YouTube moved to video-bound tokens;
+ *             visitor-bound stays as the alternative the probe can confirm).
+ */
+const CANDIDATES = [
+  { id: 'ANDROID_VR', client: 'ANDROID_VR', cookies: 'never', player: false, token: null },
+  { id: 'ANDROID_VR+cookies', client: 'ANDROID_VR', cookies: 'required', player: false, token: null },
+  { id: 'TV', client: 'TV', cookies: 'optional', player: true, token: null },
+  { id: 'WEB_EMBEDDED', client: 'WEB_EMBEDDED', cookies: 'optional', player: true, token: null },
+  { id: 'MWEB+pot(video)', client: 'MWEB', cookies: 'optional', player: true, token: 'video' },
+  { id: 'MWEB+pot(visitor)', client: 'MWEB', cookies: 'optional', player: true, token: 'visitor' },
+];
+
+const DEADLINE_MS = 38000; // whole extraction; the API waits up to 50s for us
+const EXTRACTION_CACHE_MS = 120000;
+const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36';
 
 // youtubei.js v18 is pure ESM and uses top-level await, so require() can
 // never load it (even on Node 22) — dynamic import() is mandatory. The
 // import stays LAZY so a load failure becomes a 502 JSON answer (visible in
 // the response) instead of a cold FUNCTION_INVOCATION_FAILED crash.
 let _Innertube = null;
+let _constants = null;
 let _loadPromise = null;
 
 async function loadInnertube() {
@@ -56,6 +86,7 @@ async function loadInnertube() {
         const IT = m.Innertube || (m.default && m.default.Innertube) || m.default;
         if (typeof IT !== 'function') throw new Error('youtubei.js did not export Innertube');
         _Innertube = IT;
+        _constants = m.Constants || (m.default && m.default.Constants) || null;
         return IT;
       },
       (e) => {
@@ -128,11 +159,14 @@ function bestThumb(thumbs) {
 function formatRow(f) {
   if (!f || typeof f.url !== 'string' || !f.url.startsWith('http')) return null;
   if (/\.m3u8($|\?)/.test(f.url)) return null; // playlists, not files
+  if (/[?&]sabr=1(&|$)/.test(f.url)) return null; // SABR/UMP streams can't be fetched as a file
+  if ((f.drm_families && f.drm_families.length) || f.drm_track_type) return null; // DRM'd
   const mime = f.mime_type || f.mimeType || '';
   const isAudio = Boolean(!f.has_video && f.has_audio) || /^audio\//.test(mime);
   return {
     url: f.url,
     itag: f.itag ?? null,
+    format_id: f.itag != null ? String(f.itag) : null,
     mime,
     width: f.width ?? null,
     height: f.height ?? null,
@@ -144,6 +178,10 @@ function formatRow(f) {
     // Progressive rows carry sound; adaptive video rows don't. The API and
     // UI use this to separate "with sound" from "video-only" honestly.
     has_audio: isAudio ? false : (f.has_audio ?? null),
+    // Multi-language videos expose dubbed/descriptive tracks next to the
+    // original; muxing must only ever pick the original, non-DRC track.
+    is_original: f.is_original !== false && !f.is_dubbed && !f.is_auto_dubbed && !f.is_descriptive && !f.is_secondary,
+    is_drc: Boolean(f.is_drc),
   };
 }
 
@@ -193,149 +231,275 @@ function playabilityError(playability) {
   return { error: 'unavailable', detail: reason.slice(0, 200) || `Playability: ${status || 'unknown'}.` };
 }
 
-// One Innertube session per warm lambda (sessions aren't video-bound).
-// PO tokens attach per-request (getBasicInfo accepts { client, po_token }),
-// minted in-process against this session's own visitorData.
-let sessionPromise = null;
+// One Innertube session per (cookies, player) flavor per warm lambda. Sessions
+// aren't video-bound. ANDROID_VR needs neither cookies nor the player script,
+// so it gets a lightweight anonymous session.
+const sessions = new Map();
+const extractionCache = new Map(); // videoId -> { at, result } (urls are IP-bound: same instance only)
 
 // Test seam: stub network/session/minting in unit tests.
 const _deps = {
   fetchFn: (...args) => fetch(...args),
-  sessionFactory: null, // (cookieHeader) => Promise<Innertube>
+  sessionFactory: null, // (cookieHeader, { cookies, player }) => Promise<Innertube>
   mintPoToken: (binding) => require('../lib/minter').mintPoToken(binding),
+  probe: (url, headers) => defaultProbe(url, headers),
+  now: () => Date.now(),
 };
 
-async function fetchPoToken(binding) {
+/** Status of a 2-byte ranged read, made from THIS process (= the downloading IP). */
+async function defaultProbe(url, headers) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 8000);
+  try {
+    const r = await _deps.fetchFn(url, { headers: { ...headers, range: 'bytes=0-1' }, signal: ac.signal });
+    try {
+      await r.body?.cancel();
+    } catch {
+      /* nothing to cancel */
+    }
+    return r.status;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPoToken(binding, capMs = 20000) {
   // In-process minting (lib/minter): same lambda mints and redeems, so the
   // egress IP matches by construction. Best-effort with a hard cap — a slow
-  // or failed mint must never block tokenless extraction of unwalled videos.
+  // or failed mint must never block extraction of unwalled videos.
   const attempt = _deps.mintPoToken(binding);
   attempt.catch(() => {}); // loser of the race below must not reject unhandled
+  let timer;
   try {
     return await Promise.race([
       attempt,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('mint timeout')), 30000)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('mint timeout')), capMs);
+      }),
     ]);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function getSession() {
-  if (!sessionPromise) {
-    sessionPromise = buildSession().catch((e) => {
-      sessionPromise = null;
+function getSession(cookies, player) {
+  const key = `${cookies ? 'c' : 'a'}${player ? 'p' : 'n'}`;
+  if (!sessions.has(key)) {
+    sessions.set(key, buildSession(cookies, player).catch((e) => {
+      sessions.delete(key);
       throw e;
-    });
+    }));
   }
-  return sessionPromise;
+  return sessions.get(key);
 }
 
-async function buildSession() {
-  const cookieHeader = cookiesToHeader(process.env.YOUTUBE_COOKIES);
-  if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader);
+async function buildSession(cookies, player) {
+  const cookieHeader = cookies ? cookiesToHeader(process.env.YOUTUBE_COOKIES) : '';
+  if (_deps.sessionFactory) return _deps.sessionFactory(cookieHeader, { cookies, player });
   const Innertube = await loadInnertube();
   return Innertube.create({
-    cookie: cookieHeader,
-    retrieve_player: true,
+    ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    retrieve_player: player,
   });
 }
 
-async function decipherMissing(info, session) {
-  const sd = info.streaming_data || {};
-  const all = [...(sd.formats || []), ...(sd.adaptive_formats || sd.adaptiveFormats || [])];
+function allFormats(info) {
+  const sd = (info && info.streaming_data) || {};
+  return [...(sd.formats || []), ...(sd.adaptive_formats || sd.adaptiveFormats || [])];
+}
+
+/**
+ * Solve signature AND `n` challenges. A direct `url` is NOT proof the row is
+ * usable: web-family URLs carry an `n` throttle challenge, and a row served
+ * with it unsolved is throttled to a crawl or refused. If a row needs solving
+ * and it can't be solved, it is dropped — a slow or dead URL is worse than an
+ * honest absence.
+ */
+async function decipherFormats(info, session) {
   const player = session && session.player;
-  for (const f of all) {
-    if ((!f.url || !f.url.startsWith('http')) && typeof f.decipher === 'function' && player) {
+  for (const f of allFormats(info)) {
+    const hasUrl = typeof f.url === 'string' && f.url.startsWith('http');
+    const needs = !hasUrl || /[?&]n=/.test(f.url) || Boolean(f.signature_cipher || f.cipher);
+    if (!needs) continue;
+    let solved = null;
+    if (player && typeof f.decipher === 'function') {
       try {
-        const url = await f.decipher(player);
-        if (url && url.startsWith('http')) f.url = url;
+        solved = await f.decipher(player);
       } catch {
-        /* keep undeciphered; filtered by mapper */
+        solved = null;
       }
     }
+    f.url = solved && solved.startsWith('http') ? solved : undefined;
   }
   return info;
 }
 
-async function extractVideo(videoId) {
-  // Token must be minted against the SAME visitor the player request
-  // carries (youtubei.js generates a random visitorData per session, and
-  // YouTube validates token<->visitor binding). So: reuse the cached
-  // session, mint against ITS visitor, attach the token per-request
-  // (getBasicInfo accepts { client, po_token }).
-  // Best effort throughout: tokenless still serves unwalled videos.
-  const yt = await getSession();
-  const visitorData = yt.session?.context?.client?.visitorData || null;
-  console.error(`[ytapi] extract ${videoId} visitor=${String(visitorData).slice(0, 8)}…`);
-  const attempts = [];
-  // Two passes: tokenless first (a bad token can poison an otherwise good
-  // request into a 400), tokened second — tokened ONLY on Web-family
-  // clients (platform rule). First success wins; failures accumulate
-  // across both passes for one decisive error.
-  const runPass = async (token, suffix, clients) => {
-    const withToken = token ? { po_token: token } : {};
-    for (const client of clients) {
-      const tag = `${client}${suffix}`;
-      let info = null;
-      try {
-        info = await yt.getBasicInfo(videoId, { client, ...withToken });
-      } catch (e) {
-        attempts.push(`${tag}: transport (${String((e && e.message) || e).replace(/\s+/g, ' ').trim().slice(0, 220)})`);
-        continue;
-      }
-      const ps = info && info.playability_status;
-      const status = ps && ps.status;
-      const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
-      if (status !== 'OK') {
-        attempts.push(`${tag}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
-        if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) continue;
-        const mapped = playabilityError(info.playability_status);
-        const err = new Error(mapped.detail);
-        err.code = mapped.error;
-        throw err;
-      }
-      await decipherMissing(info, yt.session || yt);
-      const data = mapInfo(info, videoId);
-      if (!data.formats.length) {
-        attempts.push(`${tag}: no direct URLs`);
-        continue;
-      }
-      return { data, client };
+/** GVS PO token travels as the `pot` query parameter on every media URL. */
+function applyPot(info, token) {
+  for (const f of allFormats(info)) {
+    if (typeof f.url !== 'string' || !f.url.startsWith('http')) continue;
+    try {
+      const u = new URL(f.url);
+      u.searchParams.set('pot', token);
+      f.url = u.toString();
+    } catch {
+      f.url = undefined;
     }
-    return null;
-  };
-  const plain = await runPass(null, '', CLIENTS_PLAIN);
-  if (plain) return plain;
-  let poToken = null;
-  let mintErr = null;
-  try {
-    poToken = await fetchPoToken(visitorData || videoId);
-    if (!poToken) {
-      try {
-        mintErr = require('../lib/minter').lastMintError();
-      } catch {
-        mintErr = null;
-      }
-    }
-  } catch {
-    poToken = null;
   }
-  console.error(
-    `[ytapi] ${videoId} pot=${poToken ? `yes:${String(poToken).slice(0, 6)}…` : 'no'}` +
-    (mintErr ? ` mintErr=${mintErr}` : ''),
-  );
-  if (poToken) {
-    const tokened = await runPass(poToken, '(pot)', CLIENTS_TOKENED);
-    if (tokened) return tokened;
+}
+
+function clientUa(client) {
+  const c = _constants && _constants.CLIENTS && _constants.CLIENTS[client];
+  return (c && c.USER_AGENT) || DEFAULT_UA;
+}
+
+/** Smallest known video stream: cheapest representative for the GVS probe. */
+function pickProbeRow(rows) {
+  const videos = rows.filter((r) => !r.is_audio);
+  const pool = videos.length ? videos : rows;
+  return [...pool].sort((a, b) => (Number(a.content_length) || Infinity) - (Number(b.content_length) || Infinity))[0];
+}
+
+const brief = (e) => String((e && e.message) || e).replace(/\s+/g, ' ').trim().slice(0, 160);
+
+async function tryCandidate(c, videoId, ctx) {
+  const tag = c.id;
+  let yt;
+  try {
+    yt = await getSession(c.cookies !== 'never' && ctx.hasCookies, c.player !== false);
+  } catch (e) {
+    ctx.attempts.push(`${tag}: session (${brief(e)})`);
+    return null;
+  }
+  let playerToken = null;
+  let urlToken = null;
+  if (c.token) {
+    const visitorData = (yt.session && yt.session.context && yt.session.context.client && yt.session.context.client.visitorData) || null;
+    playerToken = await ctx.mint(videoId);
+    urlToken = c.token === 'video' ? playerToken : (visitorData ? await ctx.mint(visitorData) : null);
+    if (!playerToken || !urlToken) {
+      ctx.attempts.push(`${tag}: no pot (${ctx.mintErr || 'mint failed'})`);
+      return null;
+    }
+  }
+  let info;
+  try {
+    info = await yt.getBasicInfo(videoId, { client: c.client, ...(playerToken ? { po_token: playerToken } : {}) });
+  } catch (e) {
+    ctx.attempts.push(`${tag}: transport (${brief(e).slice(0, 140)})`);
+    return null;
+  }
+  const ps = info && info.playability_status;
+  const status = ps && ps.status;
+  const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+  if (status !== 'OK') {
+    ctx.attempts.push(`${tag}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
+    ctx.statuses.push(status || 'no-status');
+    if (status === 'UNPLAYABLE') ctx.unplayable.push(playabilityError(ps));
+    if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || !status) return null;
+    const mapped = playabilityError(ps);
+    const err = new Error(mapped.detail);
+    err.code = mapped.error;
+    throw err;
+  }
+  ctx.statuses.push('OK');
+  await decipherFormats(info, yt.session || yt);
+  if (urlToken) applyPot(info, urlToken);
+  const data = mapInfo(info, videoId);
+  if (!data.formats.length) {
+    ctx.attempts.push(`${tag}: no direct URLs`);
+    return null;
+  }
+  const ua = clientUa(c.client);
+  let code;
+  try {
+    code = await _deps.probe(pickProbeRow(data.formats).url, { 'user-agent': ua });
+  } catch (e) {
+    ctx.attempts.push(`${tag}: probe failed (${brief(e).slice(0, 80)})`);
+    return null;
+  }
+  if (!(code >= 200 && code < 300)) {
+    ctx.attempts.push(`${tag}: googlevideo ${code}`);
+    return null;
+  }
+  return { data, client: tag, ua };
+}
+
+async function extractVideo(videoId) {
+  const hasCookies = Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES));
+  const deadline = _deps.now() + DEADLINE_MS;
+  const tokens = new Map();
+  const ctx = {
+    hasCookies,
+    attempts: [],
+    statuses: [],
+    unplayable: [],
+    mintErr: null,
+    // Minted lazily (only token candidates reach this) and memoized per extraction.
+    async mint(binding) {
+      if (tokens.has(binding)) return tokens.get(binding);
+      const remaining = deadline - _deps.now();
+      const token = remaining > 3000 ? await fetchPoToken(binding, Math.min(20000, remaining - 1000)) : null;
+      tokens.set(binding, token);
+      if (!token) {
+        try {
+          ctx.mintErr = require('../lib/minter').lastMintError() || 'mint timeout';
+        } catch {
+          ctx.mintErr = 'minter unavailable';
+        }
+      }
+      return token;
+    },
+  };
+  console.error(`[ytapi] extract ${videoId} cookies=${hasCookies ? 'yes' : 'no'}`);
+  for (const c of CANDIDATES) {
+    if (c.cookies === 'required' && !hasCookies) continue;
+    if (_deps.now() > deadline) {
+      ctx.attempts.push('deadline reached');
+      break;
+    }
+    const hit = await tryCandidate(c, videoId, ctx);
+    if (hit) {
+      console.error(`[ytapi] ${videoId} ok via ${hit.client} (${hit.data.formats.length} rows)`);
+      return hit;
+    }
+  }
+  // Every client that answered said UNPLAYABLE: that IS the verdict (private,
+  // removed, region) — don't dress it up as a transient failure.
+  if (ctx.statuses.length && ctx.statuses.every((s) => s === 'UNPLAYABLE') && ctx.unplayable.length) {
+    const mapped = ctx.unplayable[0];
+    const err = new Error(mapped.detail);
+    err.code = mapped.error;
+    throw err;
   }
   const err = new Error(
-    `No client returned direct streams [pot=${poToken ? 'yes' : 'no'}` +
-    `${mintErr ? ` mint:${mintErr}` : ''}] [${attempts.join('; ') || 'unknown'}]`,
+    `No client returned playable streams [${ctx.attempts.join('; ') || 'unknown'}]` +
+    `${ctx.mintErr ? ` [mint: ${ctx.mintErr}]` : ''}`,
   );
   err.code = 'failed';
   console.error(`[ytapi] ${videoId} failed:`, err.message);
   throw err;
+}
+
+/** Extraction memoized per warm instance: listing + download share one IP and one result. */
+async function getExtraction(videoId, { fresh = false } = {}) {
+  const hit = extractionCache.get(videoId);
+  if (!fresh && hit && _deps.now() - hit.at < EXTRACTION_CACHE_MS) return hit.result;
+  const result = await extractVideo(videoId);
+  if (extractionCache.size >= 20) extractionCache.delete(extractionCache.keys().next().value);
+  extractionCache.set(videoId, { at: _deps.now(), result });
+  return result;
+}
+
+const maxMuxBytes = () => (Number(process.env.YT_MUX_MAX_MB) > 0 ? Number(process.env.YT_MUX_MAX_MB) : 250) * 1024 * 1024;
+
+/** v2 callers get url-less rows plus synthetic muxed rows; legacy callers get raw rows. */
+function toResponseData(data, { v2, ffmpegOk }) {
+  if (!v2) return data;
+  const merged = ffmpegOk ? buildMerged(data.formats, { maxBytes: maxMuxBytes() }) : [];
+  return { ...data, formats: [...data.formats, ...merged].map(publicRow), mux: ffmpegOk };
 }
 
 function checkAuth(req) {
@@ -365,49 +529,111 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function failureStatus(e) {
+  return !e.code || e.code === 'failed' ? 502 : 422;
+}
+
+async function handleDownload(req, res, ticketStr) {
+  const ticket = verifyTicket((process.env.YTAPI_SECRET || '').trim(), ticketStr);
+  if (!ticket) {
+    send(res, 401, { ok: false, error: 'ticket', detail: 'Invalid or expired download ticket.' });
+    return;
+  }
+  // A cached extraction can be stale (URL expiry, rotated session): if
+  // googlevideo refuses it, redo the extraction once before giving up.
+  for (let pass = 0; pass < 2; pass++) {
+    let result;
+    try {
+      result = await getExtraction(ticket.v, { fresh: pass === 1 });
+    } catch (e) {
+      send(res, failureStatus(e), { ok: false, error: e.code || 'failed', detail: String((e && e.message) || e).slice(0, 300) });
+      return;
+    }
+    const plan = resolvePlan(result.data.formats, ticket.f, { height: ticket.h });
+    if (!plan) {
+      send(res, 404, { ok: false, error: 'format', detail: 'That quality is no longer available. Extract the link again.' });
+      return;
+    }
+    let ffmpegPath = null;
+    if (plan.kind === 'mux') {
+      ffmpegPath = resolveFfmpeg();
+      if (!ffmpegPath) {
+        send(res, 501, { ok: false, error: 'mux', detail: 'This deployment has no ffmpeg; pick a single-stream quality.' });
+        return;
+      }
+    }
+    try {
+      await streamPlan({
+        req, res, plan, ua: result.ua, filename: ticket.n, ffmpegPath,
+        fetchFn: (...args) => _deps.fetchFn(...args),
+      });
+      return;
+    } catch (e) {
+      if (res.headersSent) {
+        res.destroy(e);
+        return;
+      }
+      const refused = e instanceof UpstreamError && (e.status === 403 || e.status === 410);
+      if (refused && pass === 0) continue;
+      console.error('[ytapi] download failed:', (e && e.message) || e);
+      send(res, 502, { ok: false, error: 'upstream', detail: String((e && e.message) || e).slice(0, 300) });
+      return;
+    }
+  }
+}
+
+async function ping(res) {
+  let youtubei = 'ok';
+  try {
+    await loadInnertube();
+  } catch (e) {
+    youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
+  }
+  let minter = 'cold';
+  const dom = { jsdom: false, canvas: false, jsdomError: null, canvasError: null };
+  try {
+    const lib = require('../lib/minter');
+    minter = lib.minterStatus();
+    try {
+      require('jsdom');
+      dom.jsdom = true;
+    } catch (e) {
+      dom.jsdomError = String((e && e.message) || e).slice(0, 160);
+    }
+    try {
+      const { createCanvas } = require('canvas');
+      createCanvas(2, 2).getContext('2d');
+      dom.canvas = true;
+    } catch (e) {
+      dom.canvasError = String((e && e.message) || e).slice(0, 160);
+    }
+  } catch {
+    minter = 'unavailable';
+  }
+  send(res, 200, {
+    ok: true,
+    service: 'toolz-ytapi',
+    node: process.version,
+    youtubei,
+    cookies: Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES)),
+    auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
+    minter,
+    dom,
+    ffmpeg: Boolean(resolveFfmpeg()),
+    mux_max_mb: Math.round(maxMuxBytes() / 1048576),
+    candidates: CANDIDATES.map((c) => c.id),
+  });
+}
+
 async function handler(req, res) {
   // Nothing in here may throw uncaught: an uncaught throw is a
   // FUNCTION_INVOCATION_FAILED with zero diagnostics. Every failure
   // below answers JSON (and logs, for Vercel Runtime Logs).
   try {
     if (req.method === 'GET') {
-      let youtubei = 'ok';
-      try {
-        await loadInnertube();
-      } catch (e) {
-        youtubei = `fail: ${String((e && e.message) || e).slice(0, 160)}`;
-      }
-      let minter = 'cold';
-      let dom = { jsdom: false, canvas: false, jsdomError: null, canvasError: null };
-      try {
-        const lib = require('../lib/minter');
-        minter = lib.minterStatus();
-        try {
-          require('jsdom');
-          dom.jsdom = true;
-        } catch (e) {
-          dom.jsdomError = String((e && e.message) || e).slice(0, 160);
-        }
-        try {
-          const { createCanvas } = require('canvas');
-          createCanvas(2, 2).getContext('2d');
-          dom.canvas = true;
-        } catch (e) {
-          dom.canvasError = String((e && e.message) || e).slice(0, 160);
-        }
-      } catch {
-        minter = 'unavailable';
-      }
-      send(res, 200, {
-        ok: true,
-        service: 'toolz-ytapi',
-        node: process.version,
-        youtubei,
-        cookies: Boolean((process.env.YOUTUBE_COOKIES || '').trim()),
-        auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
-        minter,
-        dom,
-      });
+      const ticket = new URL(req.url || '/', 'http://local').searchParams.get('t');
+      if (ticket) await handleDownload(req, res, ticket);
+      else await ping(res);
       return;
     }
     if (req.method !== 'POST') {
@@ -425,12 +651,15 @@ async function handler(req, res) {
       return;
     }
     try {
-      const { data, client } = await extractVideo(id);
-      send(res, 200, { ok: true, data, client });
+      const { data, client } = await getExtraction(id);
+      send(res, 200, {
+        ok: true,
+        data: toResponseData(data, { v2: body.v === 2, ffmpegOk: Boolean(resolveFfmpeg()) }),
+        client,
+      });
     } catch (e) {
       console.error('[ytapi] extract failed:', (e && e.message) || e);
-      const transient = !e.code || e.code === 'failed';
-      send(res, transient ? 502 : 422, {
+      send(res, failureStatus(e), {
         ok: false,
         error: e.code || 'failed',
         detail: String((e && e.message) || e).slice(0, 300),
@@ -439,11 +668,14 @@ async function handler(req, res) {
   } catch (e) {
     console.error('[ytapi] handler crash:', (e && e.stack) || e);
     try {
-      send(res, 500, {
-        ok: false,
-        error: 'crash',
-        detail: String((e && e.message) || e).slice(0, 300),
-      });
+      if (res.headersSent) res.destroy(e);
+      else {
+        send(res, 500, {
+          ok: false,
+          error: 'crash',
+          detail: String((e && e.message) || e).slice(0, 300),
+        });
+      }
     } catch {
       res.statusCode = 500;
       res.end('{"ok":false,"error":"crash"}');
@@ -453,8 +685,7 @@ async function handler(req, res) {
 
 module.exports = handler;
 module.exports._internals = {
-  CLIENTS_PLAIN,
-  CLIENTS_TOKENED,
+  CANDIDATES,
   videoIdOf,
   cookiesToHeader,
   formatRow,
@@ -462,13 +693,20 @@ module.exports._internals = {
   playabilityError,
   checkAuth,
   fetchPoToken,
+  decipherFormats,
+  applyPot,
   extractVideo,
+  getExtraction,
+  toResponseData,
   _deps,
   _resetState: () => {
-    sessionPromise = null;
+    sessions.clear();
+    extractionCache.clear();
     _deps.fetchFn = (...args) => fetch(...args);
     _deps.sessionFactory = null;
     _deps.mintPoToken = (binding) => require('../lib/minter').mintPoToken(binding);
+    _deps.probe = (url, headers) => defaultProbe(url, headers);
+    _deps.now = () => Date.now();
     try {
       require('../lib/minter')._resetMinter();
     } catch {

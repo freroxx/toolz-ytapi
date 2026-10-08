@@ -1,16 +1,16 @@
 {
   "name": "toolz-ytapi",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "YouTube extraction microservice for toolz-downloadz-api: youtubei.js (native signature deciphering) + operator cookies. Deployed on Vercel (Node).",
+  "description": "YouTube extraction + download microservice for toolz-downloadz-api: youtubei.js (native signature/n deciphering), in-process BotGuard PO tokens, verified googlevideo streams, ffmpeg stream-copy muxing. Deployed on Vercel (Node).",
   "license": "GPL-3.0-only",
   "type": "commonjs",
   "engines": {
     "node": "22.x"
   },
   "scripts": {
-    "test": "node --test tests/test_ytapi.mjs tests/test_minter.mjs tests/test_shim.mjs",
-    "build": "esbuild api/extract.js --bundle --platform=node --format=cjs --outfile=api/ytapi.cjs --external:canvas --log-level=warning && cp node_modules/jsdom/lib/jsdom/living/xhr/xhr-sync-worker.js api/xhr-sync-worker.js && cp node_modules/jsdom/lib/jsdom/browser/default-stylesheet.css api/_vendor/default-stylesheet.css",
+    "test": "node --test tests/test_ytapi.mjs tests/test_minter.mjs tests/test_shim.mjs tests/test_stream.mjs tests/test_formats.mjs",
+    "build": "mkdir -p api/_vendor && esbuild api/extract.js --bundle --platform=node --format=cjs --outfile=api/ytapi.cjs --external:canvas --external:ffmpeg-static --log-level=warning && cp node_modules/jsdom/lib/jsdom/living/xhr/xhr-sync-worker.js api/xhr-sync-worker.js && cp node_modules/jsdom/lib/jsdom/browser/default-stylesheet.css api/_vendor/default-stylesheet.css",
     "dev": "node scripts/dev-server.js"
   },
   "dependencies": {
@@ -21,5 +21,8 @@
   },
   "devDependencies": {
     "esbuild": "^0.25.12"
+  },
+  "optionalDependencies": {
+    "ffmpeg-static": "^5.3.0"
   }
 }
