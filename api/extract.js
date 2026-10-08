@@ -62,6 +62,13 @@ const CANDIDATES = [
   { id: 'ANDROID_VR+cookies', client: 'ANDROID_VR', cookies: 'required', player: false, token: null },
   { id: 'TV', client: 'TV', cookies: 'optional', player: true, token: null },
   { id: 'WEB_EMBEDDED', client: 'WEB_EMBEDDED', cookies: 'optional', player: true, token: null },
+  // From a flagged (datacenter) IP the bot wall hits the player request itself.
+  // A BotGuard token on that request (serviceIntegrityDimensions) is what has
+  // been reported to lift it for android_vr, so the token variants of the
+  // token-free clients come BEFORE mweb. The googlevideo probe confirms which
+  // binding of the URL token is actually honored.
+  { id: 'ANDROID_VR+pot(video)', client: 'ANDROID_VR', cookies: 'never', player: false, token: 'video' },
+  { id: 'TV+pot(video)', client: 'TV', cookies: 'optional', player: true, token: 'video' },
   { id: 'MWEB+pot(video)', client: 'MWEB', cookies: 'optional', player: true, token: 'video' },
   { id: 'MWEB+pot(visitor)', client: 'MWEB', cookies: 'optional', player: true, token: 'visitor' },
 ];
@@ -246,6 +253,38 @@ const _deps = {
   now: () => Date.now(),
 };
 
+/** Names only, never values: is the cookie jar plausibly a signed-in session? */
+function cookieHealth(raw) {
+  const header = cookiesToHeader(raw);
+  const names = header ? header.split(';').map((c) => c.split('=')[0].trim()).filter(Boolean) : [];
+  const has = (n) => names.includes(n);
+  return {
+    count: names.length,
+    signedIn: has('SID') || has('__Secure-3PSID') || has('__Secure-1PSID'),
+    loginInfo: has('LOGIN_INFO'),
+    // YouTube rotates these for browser-open sessions; export from a private
+    // window and close it, or the jar is dead within hours.
+    psidts: has('__Secure-1PSIDTS') || has('__Secure-3PSIDTS'),
+  };
+}
+
+let proxyApplied = null;
+/**
+ * Route ALL outbound fetches (youtubei.js, BotGuard, probes, downloads) through
+ * YT_PROXY. googlevideo URLs bind to the egress IP, so extraction and download
+ * must share one egress: a proxy that only fronted extraction would produce
+ * URLs nobody can fetch. undici's global dispatcher is the one Node's built-in
+ * fetch reads, so a single call covers everything.
+ */
+function applyProxy() {
+  const proxy = (process.env.YT_PROXY || '').trim();
+  if (proxy === (proxyApplied || '')) return Boolean(proxy);
+  const { ProxyAgent, Agent, setGlobalDispatcher } = require('undici');
+  setGlobalDispatcher(proxy ? new ProxyAgent(proxy) : new Agent());
+  proxyApplied = proxy || null;
+  return Boolean(proxy);
+}
+
 /** Status of a 2-byte ranged read, made from THIS process (= the downloading IP). */
 async function defaultProbe(url, headers) {
   const ac = new AbortController();
@@ -388,12 +427,13 @@ async function tryCandidate(c, videoId, ctx) {
   try {
     info = await yt.getBasicInfo(videoId, { client: c.client, ...(playerToken ? { po_token: playerToken } : {}) });
   } catch (e) {
-    ctx.attempts.push(`${tag}: transport (${brief(e).slice(0, 140)})`);
+    ctx.attempts.push(`${tag}: transport (${brief(e).slice(0, 80)})`);
     return null;
   }
   const ps = info && info.playability_status;
   const status = ps && ps.status;
-  const reason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+  const rawReason = String((ps && ps.reason) || '').replace(/\s+/g, ' ').trim();
+  const reason = /not a bot/i.test(rawReason) ? 'bot wall' : rawReason.slice(0, 60);
   if (status !== 'OK') {
     ctx.attempts.push(`${tag}: ${status || 'no-status'}${reason ? ` (${reason})` : ''}`);
     ctx.statuses.push(status || 'no-status');
@@ -428,6 +468,7 @@ async function tryCandidate(c, videoId, ctx) {
 }
 
 async function extractVideo(videoId) {
+  applyProxy();
   const hasCookies = Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES));
   const deadline = _deps.now() + DEADLINE_MS;
   const tokens = new Map();
@@ -546,7 +587,7 @@ async function handleDownload(req, res, ticketStr) {
     try {
       result = await getExtraction(ticket.v, { fresh: pass === 1 });
     } catch (e) {
-      send(res, failureStatus(e), { ok: false, error: e.code || 'failed', detail: String((e && e.message) || e).slice(0, 300) });
+      send(res, failureStatus(e), { ok: false, error: e.code || 'failed', detail: String((e && e.message) || e).slice(0, 900) });
       return;
     }
     const plan = resolvePlan(result.data.formats, ticket.f, { height: ticket.h });
@@ -616,6 +657,8 @@ async function ping(res) {
     node: process.version,
     youtubei,
     cookies: Boolean(cookiesToHeader(process.env.YOUTUBE_COOKIES)),
+    cookie_health: cookieHealth(process.env.YOUTUBE_COOKIES),
+    proxy: Boolean((process.env.YT_PROXY || '').trim()),
     auth: Boolean((process.env.YTAPI_SECRET || '').trim()),
     minter,
     dom,
@@ -662,7 +705,7 @@ async function handler(req, res) {
       send(res, failureStatus(e), {
         ok: false,
         error: e.code || 'failed',
-        detail: String((e && e.message) || e).slice(0, 300),
+        detail: String((e && e.message) || e).slice(0, 900),
       });
     }
   } catch (e) {
@@ -695,6 +738,8 @@ module.exports._internals = {
   fetchPoToken,
   decipherFormats,
   applyPot,
+  applyProxy,
+  cookieHealth,
   extractVideo,
   getExtraction,
   toResponseData,

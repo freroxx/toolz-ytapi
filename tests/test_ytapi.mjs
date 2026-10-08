@@ -223,18 +223,71 @@ describe('fetchPoToken', () => {
 describe('CANDIDATES', () => {
   it('orders token-free clients first; iOS/Android are absent (platform tokens, no cookies)', () => {
     assert.deepEqual(CANDIDATES.map((c) => c.id), [
-      'ANDROID_VR', 'ANDROID_VR+cookies', 'TV', 'WEB_EMBEDDED', 'MWEB+pot(video)', 'MWEB+pot(visitor)',
+      'ANDROID_VR', 'ANDROID_VR+cookies', 'TV', 'WEB_EMBEDDED',
+      'ANDROID_VR+pot(video)', 'TV+pot(video)', 'MWEB+pot(video)', 'MWEB+pot(visitor)',
     ]);
     for (const c of CANDIDATES) assert.ok(!['IOS', 'ANDROID'].includes(c.client));
   });
-  it('only Web-family clients ever carry a PO token', () => {
-    for (const c of CANDIDATES.filter((x) => x.token)) assert.ok(['MWEB', 'WEB', 'WEB_EMBEDDED'].includes(c.client));
-    assert.ok(CANDIDATES.filter((x) => !x.token).length >= 4);
+  it('every token variant comes after every token-free client (no minting unless needed)', () => {
+    const firstTokened = CANDIDATES.findIndex((c) => c.token);
+    assert.ok(CANDIDATES.slice(0, firstTokened).every((c) => !c.token));
+    assert.ok(CANDIDATES.slice(firstTokened).every((c) => c.token));
   });
-  it('ANDROID_VR never receives cookies in its anonymous run and skips the player download', () => {
-    const vr = CANDIDATES[0];
-    assert.equal(vr.cookies, 'never');
-    assert.equal(vr.player, false);
+  it('ANDROID_VR never receives cookies in its anonymous/token runs and skips the player download', () => {
+    for (const c of CANDIDATES.filter((x) => x.client === 'ANDROID_VR' && x.id !== 'ANDROID_VR+cookies')) {
+      assert.equal(c.cookies, 'never');
+      assert.equal(c.player, false);
+    }
+  });
+});
+
+describe('cookieHealth', () => {
+  const { cookieHealth } = handler._internals;
+  it('reports names-derived health and never values', () => {
+    const jar = ['.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-3PSID\tVERYSECRET',
+      '.youtube.com\tTRUE\t/\tTRUE\t1999999999\tLOGIN_INFO\tx',
+      '.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-3PSIDTS\ty'].join('\n');
+    const h = cookieHealth(jar);
+    assert.deepEqual(h, { count: 3, signedIn: true, loginInfo: true, psidts: true });
+    assert.ok(!JSON.stringify(h).includes('VERYSECRET'));
+  });
+  it('flags a jar that is not a signed-in session, and an empty one', () => {
+    assert.equal(cookieHealth('.youtube.com\tTRUE\t/\tTRUE\t1999999999\tPREF\tf6=40000000').signedIn, false);
+    assert.deepEqual(cookieHealth(''), { count: 0, signedIn: false, loginInfo: false, psidts: false });
+  });
+});
+
+describe('proxy', () => {
+  it('routes global fetch through YT_PROXY and goes direct again when unset', async () => {
+    const http = await import('node:http');
+    const seen = [];
+    const target = http.createServer((q, r) => r.end('ok'));
+    await new Promise((r) => target.listen(0, '127.0.0.1', r));
+    const proxy = http.createServer((q, r) => {
+      seen.push(q.url);
+      const u = new URL(q.url);
+      const up = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: q.method, headers: q.headers },
+        (res) => { r.writeHead(res.statusCode, res.headers); res.pipe(r); });
+      q.pipe(up);
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    const prev = process.env.YT_PROXY;
+    const t = `http://127.0.0.1:${target.address().port}/x`;
+    try {
+      process.env.YT_PROXY = `http://127.0.0.1:${proxy.address().port}`;
+      assert.equal(handler._internals.applyProxy(), true);
+      assert.equal(await (await fetch(t)).text(), 'ok');
+      assert.deepEqual(seen, [t]);
+      delete process.env.YT_PROXY;
+      assert.equal(handler._internals.applyProxy(), false);
+      seen.length = 0;
+      await (await fetch(t)).text();
+      assert.deepEqual(seen, [], 'direct again');
+    } finally {
+      if (prev === undefined) delete process.env.YT_PROXY; else process.env.YT_PROXY = prev;
+      handler._internals.applyProxy();
+      target.close(); proxy.close();
+    }
   });
 });
 
@@ -380,6 +433,51 @@ describe('extractVideo', () => {
     stubSession(() => status('LOGIN_REQUIRED'));
     try {
       await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => /no pot/.test(e.message) && e.code === 'failed');
+    } finally { reset(); }
+  });
+
+  it('a player PO token lifts the bot wall for ANDROID_VR: token sent on the player request and as pot on URLs', async () => {
+    reset();
+    const seen = [];
+    _deps.mintPoToken = async (binding) => `TOK[${binding}]`;
+    stubSession((client, opts) => {
+      seen.push([client, opts.po_token || null]);
+      if (client === 'ANDROID_VR' && !opts.po_token) return status('LOGIN_REQUIRED', "Sign in to confirm you're not a bot");
+      return client === 'ANDROID_VR' ? okInfo() : status('LOGIN_REQUIRED', "Sign in to confirm you're not a bot");
+    });
+    try {
+      const { data, client } = await extractVideo('dQw4w9WgXcQ');
+      assert.equal(client, 'ANDROID_VR+pot(video)');
+      assert.deepEqual(seen.at(-1), ['ANDROID_VR', 'TOK[dQw4w9WgXcQ]']);
+      assert.ok(data.formats.every((f) => new URL(f.url).searchParams.get('pot') === 'TOK[dQw4w9WgXcQ]'));
+    } finally { reset(); }
+  });
+
+  it('mints the video token once for the whole run, however many candidates use it', async () => {
+    reset();
+    const minted = [];
+    _deps.mintPoToken = async (binding) => { minted.push(binding); return `T${minted.length}`; };
+    stubSession(() => status('LOGIN_REQUIRED'), { visitorData: 'VIS' });
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'));
+      assert.deepEqual(minted, ['dQw4w9WgXcQ', 'VIS']);
+    } finally { reset(); }
+  });
+
+  it('renders the bot wall compactly and the whole chain survives in the error', async () => {
+    reset();
+    _deps.mintPoToken = async () => null;
+    stubSession(() => status('LOGIN_REQUIRED', "Sign in to confirm you're not a bot"));
+    process.env.YOUTUBE_COOKIES = COOKIES;
+    try {
+      await assert.rejects(extractVideo('dQw4w9WgXcQ'), (e) => {
+        assert.match(e.message, /ANDROID_VR: LOGIN_REQUIRED \(bot wall\)/);
+        assert.match(e.message, /ANDROID_VR\+cookies: LOGIN_REQUIRED \(bot wall\)/);
+        assert.doesNotMatch(e.message, /confirm you're not a bot/);
+        for (const id of CANDIDATES.map((c) => c.id)) assert.ok(e.message.includes(id), `${id} missing`);
+        assert.ok(e.message.length < 900, `message is ${e.message.length} chars`);
+        return true;
+      });
     } finally { reset(); }
   });
 
