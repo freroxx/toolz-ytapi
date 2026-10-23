@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "🔒 Security Report"
+    url: "https://github.com/freroxx/toolz-ytapi/blob/main/SECURITY.md"
+    about: "Report security issues privately via email."
+  - name: "💬 Toolz Discord Community"
+    url: "https://discord.gg/aAswRUerwh"
+    about: "Join the official Toolz Discord for community chat, updates, and assistance."

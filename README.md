@@ -1,86 +1,210 @@
-# toolz-ytapi
+<div align="center">
+  <img src="https://i.ibb.co/jvt7B2Cy/toolz-glass-icon-dark-bg.png" width="80" alt="Toolz Logo" />
 
-YouTube extraction microservice for `toolz-downloadz-api`. Node + `youtubei.js`
-(native signature deciphering, no external JS runtime) + operator cookies.
+  <h1>toolz-ytapi</h1>
+  <p><strong>YouTube extraction microservice — native signature deciphering, no external JS runtime</strong></p>
 
-## Why this exists
+  ![Node.js](https://img.shields.io/badge/Node.js-22.x-339933?style=flat-square&logo=node.js&logoColor=white)
+  ![youtubei.js](https://img.shields.io/badge/youtubei.js-latest-FF0000?style=flat-square&logo=youtube&logoColor=white)
+  ![Vercel](https://img.shields.io/badge/Deploy-Vercel-000000?style=flat-square&logo=vercel&logoColor=white)
+  ![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square&logo=gnu&logoColor=white)
 
-Python yt-dlp on serverless fails YouTube two ways: ciphered streams need a
-JS runtime to decipher (Vercel Python has none), and player requests
-increasingly need PO tokens. `youtubei.js` deciphers natively in JS, and with
-logged-in cookies it returns direct `googlevideo` URLs — the same recipe
-cobalt's reference backend uses (`Innertube` + `retrieve_player` + cookie,
-IOS-first clients).
+  <p>
+    <a href="https://discord.gg/aAswRUerwh">💬 Discord</a> &nbsp;·&nbsp;
+    <a href="https://github.com/freroxx/toolz">📱 Main App</a> &nbsp;·&nbsp;
+    <a href="https://github.com/freroxx/toolz-downloadz-api">⚙️ Main API</a> &nbsp;·&nbsp;
+    <a href="CONTRIBUTING.md">🤝 Contributing</a>
+  </p>
+</div>
 
-The main API calls this server-to-server as a **fallback**: yt-dlp first
-(fast path), this service when yt-dlp finds zero usable formats.
+---
 
-## Deploy (Vercel)
+## 🎯 Why This Exists
 
-1. Push this repo to GitHub.
-2. Vercel → Add New → Project → import it. Framework Preset: **Other**,
-   no build command.
-3. Environment variables (same values as the main API):
-   - `YOUTUBE_COOKIES` — full Netscape `cookies.txt` from a browser logged
-     into a **throwaway** Google account.
-   - `YTAPI_SECRET` — `openssl rand -hex 32`. Must match `YTAPI_SECRET` in
-     `toolz-downloadz-api` (server-to-server auth).
-4. Deploy, then in `toolz-downloadz-api` set
-   `YT_EXTRACT_URL=https://<this-deployment>.vercel.app` and redeploy it.
+Python `yt-dlp` on serverless **fails YouTube** — ciphered streams require a JS runtime to decipher, and Vercel's Python environment has none.
 
-Verify (ping first — no secret needed, tells you if the function loads):
+`toolz-ytapi` solves this by running **[youtubei.js](https://github.com/LuanRT/YouTube.js)**, which deciphers streams natively in JavaScript with no external dependencies. With logged-in operator cookies, it returns direct `googlevideo` URLs — the same IOS-first client strategy used by services like Cobalt.
 
-```bash
-curl https://<this-deployment>.vercel.app/api/extract
-# {"ok":true,"service":"toolz-ytapi","node":"v22.x","youtubei":"ok",
-#  "cookies":true,"auth":true}
+The **main API** (`toolz-downloadz-api`) calls this service **server-to-server as a fallback**:
+
+```
+Client Request
+     │
+     ▼
+toolz-downloadz-api
+     │
+     ├─ [1] yt-dlp  ──────────► formats found? → done ✅
+     │
+     └─ [2] toolz-ytapi  ──────► zero-format fallback → direct googlevideo URLs ✅
 ```
 
-Then extract:
+---
 
-```bash
-curl -X POST https://<this-deployment>.vercel.app/api/extract \
-  -H "authorization: Bearer $YTAPI_SECRET" \
-  -H 'content-type: application/json' \
-  -d '{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
-# {"ok":true,"data":{"title":"...","formats":[...]},"client":"IOS"}
+## 🏗️ Architecture
+
+```
+toolz-ytapi/
+├── api/
+│   └── extract.js          # Vercel serverless entry point (POST /api/extract)
+├── lib/
+│   └── minter.js           # PO Token minting via bgutils-js
+├── test/
+│   └── *.test.js           # node --test offline suite (mocked transport)
+├── api/ytapi.cjs           # esbuild bundle → what Vercel actually deploys
+└── vercel.json
 ```
 
-## Contract
+### 🔑 PO Token Flow (In-Process)
 
-`POST /api/extract` with `{ "url" }`:
+Tokens are minted entirely in-process — no external service, no split egress:
 
-- `200 { ok:true, data, client }` — `data` carries metadata plus
-  `formats[]`: `{ url, itag, mime, width, height, bitrate, content_length,
-  quality_label, fps, is_audio, has_audio }`. Only direct-URL rows;
-  no playlists, no cipher-only entries.
-- `422 { ok:false, error, detail }` — `unavailable` / `private` / `age` /
-  `region` / `login` (bot-wall: rotate cookies) / `failed`.
-- `401` bad secret, `400` bad URL, `405` non-POST.
+```
+Cold Start
+    │
+    ▼
+Innertube session created (retrieve_player: true → fetches player JS, ~few sec)
+    │
+    ▼
+visitorData extracted from session
+    │
+    ▼
+lib/minter.js (bgutils-js) mints PO Token against visitorData
+    │
+    ├─ Mint + Redeem share ONE egress IP ✅ (avoids bot-wall mismatch)
+    │
+    └─ Extraction order:
+           [1] Tokenless clients  →  IOS, ANDROID, TV, WEB_EMBEDDED
+           [2] Tokened clients    →  MWEB, WEB_EMBEDDED
+```
 
-## Notes
+One Innertube session is kept alive **per warm lambda** — cold starts take a few seconds while the player JS is fetched (within `maxDuration: 60`).
 
-- One Innertube session per warm lambda (sessions aren't video-bound).
-- PO tokens mint **in-process** (`lib/minter.js`, bgutils-js): the token is
-  minted against the session's own visitorData (YouTube validates
-  token<->visitor binding) and attached per-request (`getBasicInfo(id,
-  { client, po_token })`, the documented youtubei.js API). Mint and redeem
-  share one egress IP by construction — a separate minter deployment cannot
-  satisfy this, which is why `toolz-pot` is parked as reference only.
-  Each extraction tries tokenless clients
-  first (a bad token can poison a good request into a 400), then repeats
-  with the token; tokenless still serves unwalled videos.
-- `retrieve_player: true` fetches YouTube's player JS on cold start
-  (a few seconds, inside `maxDuration: 60`).
-- Clients tried in order, tokenless first: IOS, ANDROID, TV, WEB_EMBEDDED; then tokened (Web-family only, per PO platform rule): MWEB, WEB_EMBEDDED.
-- GPL-3.0 (youtubei.js is GPL-3.0 licensed).
+---
 
-## Local dev / tests
+## 🌐 API Contract
+
+### `POST /api/extract`
+
+**Request**
+```json
+{
+  "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+}
+```
+
+**Headers**
+```
+Authorization: Bearer <YTAPI_SECRET>
+Content-Type: application/json
+```
+
+### Response Codes
+
+| Status | Body | Meaning |
+|--------|------|---------|
+| `200` | `{ ok: true, data, client }` | Success — `data` has metadata + `formats[]` |
+| `400` | `{ ok: false, error, detail }` | Bad or missing URL |
+| `401` | `{ ok: false, error }` | Invalid or missing `YTAPI_SECRET` |
+| `405` | `{ ok: false, error }` | Non-POST method |
+| `422` | `{ ok: false, error, detail }` | Unavailable / private / age-gated / region-blocked / bot-wall / all clients failed |
+
+### `formats[]` Object Shape
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `url` | `string` | Direct `googlevideo` download URL |
+| `itag` | `number` | YouTube itag identifier |
+| `mime` | `string` | MIME type (e.g. `video/mp4`) |
+| `width` | `number \| null` | Video width in pixels |
+| `height` | `number \| null` | Video height in pixels |
+| `bitrate` | `number \| null` | Bitrate in bps |
+| `quality_label` | `string \| null` | Human label (e.g. `1080p`) |
+| `fps` | `number \| null` | Frames per second |
+| `is_audio` | `boolean` | True for audio-only tracks |
+| `has_audio` | `boolean` | True if stream contains audio |
+
+> **Direct-URL rows only** — adaptive and muxed streams with direct URLs; no manifest streams.
+
+### Health Check
 
 ```bash
+curl https://<this>.vercel.app/api/extract
+# {"ok":true,"service":"toolz-ytapi","node":"v22.x","youtubei":"ok","cookies":true,"auth":true}
+```
+
+---
+
+## ⚙️ Environment Variables
+
+| Variable | Purpose |
+|----------|---------|
+| `YOUTUBE_COOKIES` | Full Netscape `cookies.txt` from a throwaway Google account — enables logged-in extraction and unlocks direct `googlevideo` URLs |
+| `YTAPI_SECRET` | `openssl rand -hex 32` — server-to-server bearer token. **Must match** the `YTAPI_SECRET` set in `toolz-downloadz-api` |
+
+---
+
+## 🚀 Deploy to Vercel
+
+```bash
+# 1. Vercel Dashboard → Add New → Project → Import toolz-ytapi
+# 2. Framework Preset: Other
+#    Build Command: (leave empty)
+#    Output Directory: (leave empty)
+# 3. Add environment variables:
+#      YOUTUBE_COOKIES  →  <paste full Netscape cookies.txt content>
+#      YTAPI_SECRET     →  $(openssl rand -hex 32)
+# 4. Deploy
+
+# 5. Wire up in toolz-downloadz-api:
+#      YT_EXTRACT_URL=https://<your-deployment>.vercel.app
+```
+
+---
+
+## 🛠️ Local Development
+
+```bash
+# Install dependencies
 npm install
-npm test   # node --test, offline (mocked transport)
-npm run build  # esbuild bundle -> api/ytapi.cjs (what Vercel deploys)
+
+# Run offline test suite (mocked transport — no real network calls)
+npm test
+
+# Build esbuild bundle → api/ytapi.cjs (what Vercel deploys)
+npm run build
 ```
 
-`YOUTUBE_COOKIES`/`YTAPI_SECRET` come from `.env.example`; never commit them.
+---
+
+## 🔗 Companion Repos
+
+| Repo | Role |
+|------|------|
+| [toolz-downloadz-api](https://github.com/freroxx/toolz-downloadz-api) | Main download API — calls this service as yt-dlp fallback |
+| [toolz-downloadz](https://github.com/freroxx/toolz-downloadz) | Frontend UI |
+| [toolz-cobalt](https://github.com/freroxx/toolz-cobalt) | Self-hosted Cobalt engine |
+| [toolz](https://github.com/freroxx/toolz) | Main app |
+
+---
+
+## ⚖️ Legal & Trademarks
+
+This extraction service is intended solely for personal, non-commercial archiving. YouTube and Google are trademarks of Google LLC. This project is not affiliated with or endorsed by Google LLC. No DRM circumvention is performed.
+
+---
+
+## 📄 License & Community
+
+Distributed under the **GNU General Public License v3.0** (inherited from [youtubei.js](https://github.com/LuanRT/YouTube.js)). See [`LICENSE`](LICENSE) for details.
+
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Accessibility Statement](ACCESSIBILITY.md)
+
+---
+
+<div align="center">
+  <img src="https://i.ibb.co/jvt7B2Cy/toolz-glass-icon-dark-bg.png" width="48" alt="Toolz Logo" /><br/>
+  <sub>Part of the <a href="https://github.com/freroxx/toolz"><strong>Toolz Suite</strong></a> · Built with ❤️ by <a href="https://github.com/freroxx">freroxx</a></sub>
+</div>

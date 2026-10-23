@@ -1,0 +1,11 @@
+name: "Feature Proposal"
+description: "Suggest an improvement to toolz-ytapi extraction or client handling"
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: "Proposal Details"
+    validations:
+      required: true
